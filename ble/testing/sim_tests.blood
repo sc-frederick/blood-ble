@@ -1,0 +1,109 @@
+namespace ble.testing
+
+priv const ADDRESS: str = "C0:00:00:00:00:01"
+
+priv fn sensor() -> Vec<Peripheral> {
+    [Peripheral {
+        address: ADDRESS
+        services: [Service {
+            uuid: ble.uuid16(0x180f)
+            characteristics: [
+                Characteristic { uuid: ble.uuid16(0x2a19), value: [80] },
+                Characteristic { uuid: ble.uuid16(0x2a19), value: [20] },
+                Characteristic { uuid: ble.uuid16(0x2a1b), properties: ble.Properties { notify: true } },
+            ]
+        }]
+    }]
+}
+
+priv fn id() -> ble.DeviceId { ble.DeviceId.from_raw(ADDRESS) }
+priv fn soon() -> std.time.Duration { std.time.seconds(1) }
+
+/// Attaches only long enough to learn one id.
+priv fn first_characteristic() -> ble.CharacteristicId needs { ble.Central } fails { ble.Error } {
+    let session = ble.attach(id(), soon())?
+    defer session.close()
+    session.services()?[0].characteristics[0].id
+}
+
+test "duplicate UUIDs read their own values" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let found = ble.find_characteristics(session.services()?, ble.uuid16(0x180f), ble.uuid16(0x2a19))
+        assert session.read(found[0].id, soon())? == [80]
+        assert session.read(found[1].id, soon())? == [20]
+    }
+}
+
+test "closing a session leaves the device connected and stales its ids" {
+    provide { Sim(sensor()) } {
+        let old = first_characteristic()?
+        assert Control.open_sessions() == 0
+        assert Control.is_connected(ADDRESS)
+        let second = ble.attach(id(), soon())?
+        defer second.close()
+        assert (try second.read(old, soon())) == .Err(.StaleHandle)
+        assert (try ble.Central.read(old, soon())) == .Err(.StaleHandle)
+    }
+}
+
+test "link loss stales the session and blocks attaching" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let level = session.services()?[0].characteristics[0].id
+        Control.disconnect(ADDRESS)
+        assert (try session.read(level, soon())) == .Err(.StaleHandle)
+        assert (try ble.Central.attach(id(), soon())) == .Err(.NotConnected)
+    }
+}
+
+test "scripted failures are used once" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let level = session.services()?[0].characteristics[0].id
+        Control.fail_next_read(.TimedOut)
+        assert (try session.read(level, soon())) == .Err(.TimedOut)
+        assert session.read(level, soon())? == [80]
+    }
+}
+
+test "a characteristic without the read property refuses reads" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let result = try session.read(session.services()?[0].characteristics[2].id, soon())
+        assert result is .Err(.Unsupported { .. })
+    }
+}
+
+test "ids never outlive their session" (seed: u64, mut tape: std.Tape) {
+    provide { Sim(sensor()) } {
+        let live: Vec<(ble.SessionId, ble.CharacteristicId)> = []
+        let ended: Vec<ble.CharacteristicId> = []
+        for _ in 0..30 {
+            match tape.pick(3) {
+                0 => {
+                    let s = ble.Central.attach(id(), soon())?
+                    live.push((s, ble.Central.services(s)?[0].characteristics[0].id))
+                }
+                1 => {
+                    if live.is_empty() { continue }
+                    let at = tape.pick(live.len())
+                    let (s, c) = live[at]
+                    let _ = live.swap_remove(at)?
+                    ble.Central.detach(s)
+                    ended.push(c)
+                }
+                _ => {
+                    for pair in live { assert ble.Central.read(pair.1, soon())? == [80] }
+                    for c in ended { assert (try ble.Central.read(c, soon())) == .Err(.StaleHandle) }
+                }
+            }
+        }
+        assert Control.open_sessions() == live.len()
+        assert Control.is_connected(ADDRESS)
+    }
+}

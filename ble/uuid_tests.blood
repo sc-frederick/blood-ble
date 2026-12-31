@@ -1,0 +1,16 @@
+namespace ble
+
+test "uuid16 expands onto the Bluetooth Base UUID" {
+    assert uuid16(0x180f).text() == "0000180f-0000-1000-8000-00805f9b34fb"
+    assert uuid16(0x2a19) == std.Uuid.parse("00002A19-0000-1000-8000-00805F9B34FB")?
+}
+
+test "short_uuid inverts uuid16" (seed: u64, mut tape: std.Tape) {
+    let short = tape.pick(0x10000).to_u16()
+    assert short_uuid(uuid16(short)) == Option.Some(short)
+}
+
+test "short_uuid rejects vendor and 32-bit UUIDs" {
+    assert short_uuid(std.Uuid.parse("12345678-1234-5678-1234-56789abcdef0")?).is_none()
+    assert short_uuid(std.Uuid.parse("0001180f-0000-1000-8000-00805f9b34fb")?).is_none()
+}

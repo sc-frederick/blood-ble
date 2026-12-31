@@ -1,0 +1,7 @@
+/// Simulated Bluetooth peripherals for tests without hardware (`namespace ble.testing`).
+Package {
+    name: "ble.testing"
+    src: "."
+    caps: []
+    deps: [Dep { name: "ble", caps: [] }]
+}

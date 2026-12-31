@@ -1,0 +1,31 @@
+/// The one failure type every `ble` operation reports.
+namespace ble
+
+/// Why a Bluetooth operation failed.
+///
+/// `detail` is text from the backend for people to read. Do not branch on it.
+@derive(Eq, Show)
+pub enum Error {
+    /// The Bluetooth service or its connection is missing or has gone away.
+    Unavailable { detail: str }
+    /// The operating system refused this process access to Bluetooth.
+    AccessDenied { detail: str }
+    /// No known device has this id.
+    DeviceNotFound
+    /// The device has no Low Energy connection.
+    NotConnected
+    /// The peripheral refused the operation, often because it needs pairing or authorization.
+    NotPermitted { detail: str }
+    /// The attribute or backend does not support the operation.
+    Unsupported { detail: str }
+    /// Another operation is running on the same attribute.
+    Busy
+    /// The deadline passed. The operation may still have taken effect.
+    TimedOut
+    /// The session is closed or the attribute no longer exists. Attach again for new handles.
+    StaleHandle
+    /// The backend sent data that does not follow its documented contract.
+    Malformed { detail: str }
+    /// Any other failure, with the backend's own error code.
+    Backend { code: str, detail: str }
+}

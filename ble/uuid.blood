@@ -1,0 +1,21 @@
+/// Bluetooth UUIDs. Attributes are identified by `std.Uuid`; this file adds the short forms.
+namespace ble
+
+/// The low 64 bits of the Bluetooth Base UUID, `00000000-0000-1000-8000-00805f9b34fb`.
+priv const BASE_LO: u64 = 0x800000805f9b34fb
+
+/// The high word of the Base UUID below its top 32 bits.
+priv const BASE_HI: u64 = 0x1000
+
+/// The full form of a 16-bit UUID assigned by the Bluetooth SIG, such as `0x180F`.
+pub fn uuid16(short: u16) -> std.Uuid {
+    std.Uuid { hi: (short.to_u64() << 32) | BASE_HI, lo: BASE_LO }
+}
+
+/// The 16-bit form of `uuid`, or `.None` when it is not derived from the Base UUID.
+pub fn short_uuid(uuid: std.Uuid) -> Option<u16> {
+    if uuid.lo != BASE_LO || (uuid.hi & 0xffffffff) != BASE_HI { return .None }
+    let short = uuid.hi >> 32
+    if short > 0xffff { return .None }
+    .Some(short.to_u16())
+}

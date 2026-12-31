@@ -1,0 +1,136 @@
+/// Values describing adapters, devices and their GATT attributes.
+namespace ble
+
+/// Names one adapter within a backend. The text is opaque and backend-specific.
+@derive(Eq, Hash, Show)
+pub struct AdapterId { priv raw: str }
+
+/// Wraps a backend's own adapter name. For backend authors.
+pub fn AdapterId.from_raw(raw: str) -> AdapterId { AdapterId { raw: raw.clone() } }
+
+/// The backend's own name for the adapter.
+pub fn AdapterId.raw(id: AdapterId) -> view str { id.raw }
+
+/// Names one known device within a backend. The text is opaque and backend-specific.
+@derive(Eq, Hash, Show)
+pub struct DeviceId { priv raw: str }
+
+/// Wraps a backend's own device name. For backend authors.
+pub fn DeviceId.from_raw(raw: str) -> DeviceId { DeviceId { raw: raw.clone() } }
+
+/// The backend's own name for the device.
+pub fn DeviceId.raw(id: DeviceId) -> view str { id.raw }
+
+/// A local Bluetooth controller.
+@derive(Eq, Show)
+pub struct Adapter {
+    pub id: AdapterId
+    pub address: str
+    pub name: str
+    pub powered: bool
+}
+
+/// What is known about a device's current connection.
+@derive(Copy, Eq, Show)
+pub enum Link {
+    /// No Low Energy connection. A dual-mode device may still be connected over Bluetooth Classic.
+    Disconnected
+    /// Connected over Low Energy.
+    LowEnergy
+    /// Connected, but the backend cannot tell over which transport.
+    Unspecified
+}
+
+/// Reports whether attaching to this device can succeed without a new connection.
+pub fn Link.is_attachable(link: Link) -> bool {
+    match link {
+        .LowEnergy | .Unspecified => true
+        .Disconnected => false
+    }
+}
+
+/// A device the operating system knows about, connected or not.
+@derive(Eq, Show)
+pub struct Device {
+    pub id: DeviceId
+    pub adapter: AdapterId
+    pub address: str
+    /// The best display name available, if the device has one.
+    pub name: Option<str>
+    pub paired: bool
+    pub link: Link
+    /// Service UUIDs the device has advertised or exposed. This may be incomplete.
+    pub services: Vec<std.Uuid>
+}
+
+/// Names one attachment to a device. Never reused while its backend is running.
+@derive(Copy, Eq, Hash, Show)
+pub struct SessionId { priv raw: u64 }
+
+/// Wraps a backend's session number. For backend authors.
+pub fn SessionId.from_raw(raw: u64) -> SessionId { SessionId { raw } }
+
+/// The backend's session number.
+pub fn SessionId.raw(id: SessionId) -> u64 { id.raw }
+
+/// Names one characteristic instance within one session.
+///
+/// Two characteristics can share a UUID, so operations take this id. It stops working when its
+/// session ends, even if the same device is attached again.
+@derive(Copy, Eq, Hash, Show)
+pub struct CharacteristicId {
+    priv session: SessionId
+    priv index: u64
+}
+
+/// Builds the id of the characteristic at `index` in `session`. For backend authors.
+pub fn CharacteristicId.new(session: SessionId, index: u64) -> CharacteristicId {
+    CharacteristicId { session, index }
+}
+
+/// The session that issued this id.
+pub fn CharacteristicId.session(id: CharacteristicId) -> SessionId { id.session }
+
+/// The backend's position for this characteristic within its session.
+pub fn CharacteristicId.index(id: CharacteristicId) -> u64 { id.index }
+
+/// The operations a characteristic declares.
+@derive(Copy, Eq, Show, Default)
+pub struct Properties {
+    pub read: bool = false
+    pub write: bool = false
+    pub write_without_response: bool = false
+    pub notify: bool = false
+    pub indicate: bool = false
+}
+
+/// One characteristic instance.
+@derive(Copy, Eq, Show)
+pub struct Characteristic {
+    pub id: CharacteristicId
+    pub uuid: std.Uuid
+    pub properties: Properties
+}
+
+/// One GATT service instance and its characteristics.
+@derive(Eq, Show)
+pub struct Service {
+    pub uuid: std.Uuid
+    pub primary: bool
+    pub characteristics: Vec<Characteristic>
+}
+
+/// Every characteristic with UUID `characteristic` in a service with UUID `service`.
+///
+/// The result can hold several entries because UUIDs need not be unique.
+pub fn find_characteristics(services: [Service], service: std.Uuid, characteristic: std.Uuid) -> Vec<Characteristic> {
+    let found: Vec<Characteristic> = []
+    for s in services {
+        if s.uuid == service {
+            for c in s.characteristics {
+                if c.uuid == characteristic { found.push(c) }
+            }
+        }
+    }
+    found
+}

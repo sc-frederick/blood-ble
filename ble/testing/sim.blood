@@ -1,0 +1,177 @@
+/// A deterministic in-memory `ble.Central` with scripted peripherals and failures.
+namespace ble.testing
+
+/// One simulated characteristic.
+pub struct Characteristic {
+    pub uuid: std.Uuid
+    pub value: Vec<u8> = []
+    pub properties: ble.Properties = ble.Properties { read: true }
+}
+
+/// One simulated service.
+pub struct Service {
+    pub uuid: std.Uuid
+    pub characteristics: Vec<Characteristic> = []
+}
+
+/// One simulated device. Its `address` is also its raw device id.
+pub struct Peripheral {
+    pub address: str
+    pub name: Option<str> = .None
+    pub link: ble.Link = .LowEnergy
+    pub services: Vec<Service> = []
+}
+
+/// Changes a running simulation from a test.
+pub shareable service Control {
+    /// Drops the device's connection and ends its sessions, as real link loss does.
+    fn disconnect(address: str)
+    /// Makes the next read fail with `error`. Queued failures are used in order.
+    fn fail_next_read(error: ble.Error)
+    /// Counts sessions that are still attached.
+    fn open_sessions() -> u64
+    /// Reports whether the device has a connection.
+    fn is_connected(address: str) -> bool
+}
+
+@derive(Copy)
+priv struct SimSession { id: ble.SessionId, peripheral: u64 }
+
+priv struct World {
+    peripherals: Vec<Peripheral>
+    sessions: Vec<SimSession> = []
+    last_session: u64 = 0
+    read_failures: std.VecDeque<ble.Error>
+}
+
+priv const ADAPTER: str = "sim0"
+
+priv fn world_new(move peripherals: Vec<Peripheral>) -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex<World>(World { peripherals: move peripherals, read_failures: std.VecDeque.new<ble.Error>() })
+}
+
+priv fn World.find(w: World, address: str) -> Option<u64> {
+    for i in 0..w.peripherals.len() {
+        if w.peripherals[i].address == address { return .Some(i) }
+    }
+    .None
+}
+
+priv fn World.peripheral_of(w: World, session: ble.SessionId) -> u64 fails { ble.Error } {
+    for s in w.sessions {
+        if s.id == session { return s.peripheral }
+    }
+    fail .StaleHandle
+}
+
+priv fn World.devices(w: World) -> Vec<ble.Device> {
+    let out: Vec<ble.Device> = []
+    for p in w.peripherals {
+        out.push(ble.Device {
+            id: ble.DeviceId.from_raw(p.address)
+            adapter: ble.AdapterId.from_raw(ADAPTER)
+            address: p.address.clone()
+            name: p.name.clone()
+            paired: true
+            link: p.link
+            services: [s.uuid for s in p.services]
+        })
+    }
+    out
+}
+
+priv fn World.attach(mut w: World, device: ble.DeviceId) -> ble.SessionId fails { ble.Error } {
+    let .Some(at) = w.find(device.raw()) else { fail .DeviceNotFound }
+    if !w.peripherals[at].link.is_attachable() { fail .NotConnected }
+    w.last_session += 1
+    let id = ble.SessionId.from_raw(w.last_session)
+    w.sessions.push(SimSession { id, peripheral: at })
+    id
+}
+
+priv fn World.services(w: World, session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
+    let at = w.peripheral_of(session)?
+    let out: Vec<ble.Service> = []
+    let index: u64 = 0
+    for s in w.peripherals[at].services {
+        let characteristics: Vec<ble.Characteristic> = []
+        for c in s.characteristics {
+            characteristics.push(ble.Characteristic {
+                id: ble.CharacteristicId.new(session, index)
+                uuid: c.uuid
+                properties: c.properties
+            })
+            index += 1
+        }
+        out.push(ble.Service { uuid: s.uuid, primary: true, characteristics: move characteristics })
+    }
+    out
+}
+
+priv fn World.read(mut w: World, id: ble.CharacteristicId) -> Vec<u8> fails { ble.Error } {
+    let at = w.peripheral_of(id.session())?
+    if w.read_failures.pop_front() is .Some(error) { fail error.clone() }
+    let index: u64 = 0
+    for s in w.peripherals[at].services {
+        for c in s.characteristics {
+            if index == id.index() {
+                if !c.properties.read { fail .Unsupported { detail: "characteristic is not readable" } }
+                return c.value.clone()
+            }
+            index += 1
+        }
+    }
+    fail .StaleHandle
+}
+
+priv fn World.detach(mut w: World, session: ble.SessionId) {
+    w.sessions.retain { s => s.id != session }
+}
+
+priv fn World.disconnect(mut w: World, address: str) {
+    let .Some(at) = w.find(address) else { return }
+    w.peripherals[at].link = .Disconnected
+    w.sessions.retain { s => s.peripheral != at }
+}
+
+/// Simulates one powered adapter and `peripherals`. Each `provide` starts from fresh state.
+///
+/// Timeouts are accepted and never expire, because every operation finishes at once.
+pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = world_new(move peripherals)
+
+    fn adapters() -> Vec<ble.Adapter> {
+        [ble.Adapter { id: ble.AdapterId.from_raw(ADAPTER), address: "00:00:00:00:00:00", name: "Simulated adapter", powered: true }]
+    }
+    fn devices() -> Vec<ble.Device> {
+        std.sync.Shared.with_mutex(world) { mut w => w.devices() }
+    }
+    fn attach(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
+        let _ = timeout
+        std.sync.Shared.with_mutex(world) { mut w => w.attach(device)? }
+    }
+    fn services(session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
+        std.sync.Shared.with_mutex(world) { mut w => w.services(session)? }
+    }
+    fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
+        let _ = timeout
+        std.sync.Shared.with_mutex(world) { mut w => w.read(characteristic)? }
+    }
+    fn detach(session: ble.SessionId) {
+        std.sync.Shared.with_mutex(world) { mut w => w.detach(session) }
+    }
+    fn disconnect(address: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.disconnect(address) }
+    }
+    fn fail_next_read(error: ble.Error) {
+        std.sync.Shared.with_mutex(world) { mut w => w.read_failures.push_back(error.clone()) }
+    }
+    fn open_sessions() -> u64 {
+        std.sync.Shared.with_mutex(world) { mut w => w.sessions.len() }
+    }
+    fn is_connected(address: str) -> bool {
+        std.sync.Shared.with_mutex(world) { mut w =>
+            if w.find(address) is .Some(at) { w.peripherals[at].link.is_attachable() } else { false }
+        }
+    }
+}

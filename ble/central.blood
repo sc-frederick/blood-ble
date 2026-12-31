@@ -1,0 +1,58 @@
+/// The backend service and the session handle applications use.
+namespace ble
+
+/// A Bluetooth Low Energy central.
+///
+/// Applications declare `needs { ble.Central }`, and the program's entry provides a backend such
+/// as `ble.bluez.Live`. Prefer [[attach]] over calling `attach` and `detach` here, because its
+/// [[Session]] cannot be forgotten.
+///
+/// Every backend keeps these promises:
+/// - No operation pairs, connects or disconnects a device.
+/// - Ids from an ended session fail with `Error.StaleHandle`.
+/// - `detach` accepts a session that has already ended.
+pub shareable service Central {
+    /// Lists local adapters.
+    fn adapters() -> Vec<Adapter> fails { Error }
+    /// Lists devices known to the operating system, without scanning.
+    fn devices() -> Vec<Device> fails { Error }
+    /// Joins the existing connection to `device` and waits for its services to be discovered.
+    fn attach(device: DeviceId, timeout: std.time.Duration) -> SessionId fails { Error }
+    /// Lists the services found when the session was attached.
+    fn services(session: SessionId) -> Vec<Service> fails { Error }
+    /// Reads a characteristic's current value from the peripheral.
+    fn read(characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { Error }
+    /// Ends a session. The device stays connected.
+    fn detach(session: SessionId)
+}
+
+/// An attachment to a connected device. Release it with [[Session.close]].
+pub linear struct Session { priv id: SessionId }
+
+/// Joins the existing connection to `device`, failing with `Error.NotConnected` if there is none.
+///
+/// `timeout` covers the whole wait, including service discovery.
+pub fn attach(device: DeviceId, timeout: std.time.Duration) -> Session needs { Central } fails { Error } {
+    let id = Central.attach(device, timeout)?
+    Session { id }
+}
+
+/// This session's id.
+pub fn Session.id(s: Session) -> SessionId { s.id }
+
+/// Lists the services found when the session was attached.
+pub fn Session.services(s: Session) -> Vec<Service> needs { Central } fails { Error } {
+    Central.services(s.id)?
+}
+
+/// Reads a characteristic's current value. An id from another session fails with `Error.StaleHandle`.
+pub fn Session.read(s: Session, characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Central } fails { Error } {
+    if characteristic.session() != s.id { fail .StaleHandle }
+    Central.read(characteristic, timeout)?
+}
+
+/// Ends the session and leaves the device connected.
+pub fn Session.close(move s: Session) needs { Central } {
+    let Session { id } = move s
+    Central.detach(id)
+}

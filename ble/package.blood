@@ -1,0 +1,7 @@
+/// Platform-independent Bluetooth Low Energy central API (`namespace ble`).
+/// Pure Blood: no host access and no foreign code. Backends live in their own packages.
+Package {
+    name: "ble"
+    src: "."
+    caps: []
+}
