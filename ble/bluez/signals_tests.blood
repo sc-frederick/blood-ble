@@ -82,3 +82,16 @@ test "only the end of the connection ends a link" {
     assert ends_link(.InterfacesRemoved { path: "/d", interfaces: [DEVICE] }, "/d")
     assert ends_link(.OwnerChanged { name: BLUEZ }, "/d")
 }
+
+test "losing one bearer does not end every link" {
+    for (interface, expected) in [(DEVICE, true), (BEARER_LE, false), (BEARER_CLASSIC, false)] {
+        assert ends_all_links(.PropertiesChanged { path: "/d", interface: interface.clone(), changed: [Property { name: "Connected", value: .Flag(false) }], invalidated: [] }, "/d") == expected
+    }
+    assert ends_all_links(.InterfacesRemoved { path: "/d", interfaces: [DEVICE] }, "/d")
+}
+
+test "only the Classic bearer starts a Classic link" {
+    for (path, interface, on, expected) in [("/d", BEARER_CLASSIC, true, true), ("/d", BEARER_CLASSIC, false, false), ("/d", BEARER_LE, true, false), ("/d", DEVICE, true, false), ("/e", BEARER_CLASSIC, true, false)] {
+        assert starts_classic_link(.PropertiesChanged { path: path.clone(), interface: interface.clone(), changed: [Property { name: "Connected", value: .Flag(on) }], invalidated: [] }, "/d") == expected
+    }
+}

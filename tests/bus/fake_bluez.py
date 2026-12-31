@@ -52,7 +52,7 @@ def objects():
             "org.example.Unknown1": {},
             "org.bluez.Device1": {
                 "Adapter": v("o", ADAPTER), "Address": v("s", "C0:00:00:00:00:01"),
-                "AddressType": v("s", "random"), "Alias": v("s", "Sensor \u00e9"),
+                "AddressType": v("s", "public" if scenario.get("classic") else "random"), "Alias": v("s", "Sensor \u00e9"),
                 "Paired": v("b", True), "Connected": v("b", connected),
                 "ServicesResolved": v("b", resolved),
                 "UUIDs": v("as", ["0000180f" + BASE]), "RSSI": v("n", -40),
@@ -314,17 +314,24 @@ def on_link(sender, interface, method, call):
             call.return_dbus_error("org.bluez.Error.InProgress", "connecting")
         else:
             connecting.append(call)
-            if not how.get("hang"):
+            if how.get("others_cancel_ms"):
+                GLib.timeout_add(how.pop("others_cancel_ms"), cancelled_by_others)
+            elif how.get("hang_once"):
+                how.pop("hang_once")
+            elif not how.get("hang"):
                 GLib.timeout_add(how.get("after_ms", 100), finish_connecting)
         return
     log.write(f"dropped_via={interface}\n")
+    if connected and interface != "org.bluez.Device1" and not scenario.get("classic"):
+        return  # BlueZ 5.88 neither disconnects nor answers here if the address is random.
     if how.get("disconnect_error"):
         call.return_dbus_error(how["disconnect_error"], "scripted failure")
     elif connecting and interface == "org.bluez.Device1":
         attempt = connecting.pop()
         if attempt == "foreign":
             log.write("foreign=cancelled\n")
-        else:
+        elif attempt.get_interface_name() == "org.bluez.Device1":
+            # BlueZ never answers a cancelled attempt that came through the bearer interface.
             attempt.return_dbus_error("org.bluez.Error.Failed", "br-connection-canceled")
         call.return_value(None)
     elif not connected:
@@ -354,12 +361,25 @@ def finish_connecting():
             changed("org.bluez.Device1", "Connected", True)
         else:
             set_connected(True)
-        if how.get("late_reply"):
+        if how.get("classic_joins"):
+            scenario["classic"] = True
+            changed("org.bluez.Bearer.BREDR1", "Connected", True)
+        if how.pop("reply_lost_once", False):
+            pass  # The link comes up, but its caller never hears of it.
+        elif how.get("late_reply"):
             held.append(call)
         else:
             call.return_value(None)
         if how.get("drops_after_ms"):
             GLib.timeout_add(how["drops_after_ms"], foreign_reconnect)
+    return False
+
+
+def cancelled_by_others():
+    """Another program disconnects the device on every link. The attempt gets no reply."""
+    connecting.clear()
+    scenario["classic"] = False
+    changed("org.bluez.Device1", "Connected", False)
     return False
 
 

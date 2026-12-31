@@ -470,6 +470,8 @@ pub fn main() -> u8 {
                     "scan_rssi" => probe_scan_rssi()?
                     "connect_two" => probe_connect_two()?
                     "connect_late" => probe_connect_late()?
+                    "connect_again" => probe_connect_again()?
+                    "connect_lost" => probe_connect_lost()?
                     "connect_classic" => probe_connect_classic()?
                     "connect_race" => probe_disconnect_race()?
                     "connect_other" => probe_disconnect_other()?

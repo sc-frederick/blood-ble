@@ -77,8 +77,8 @@ priv struct Dial {
     device: str
     /// The unanswered `Connect`, or 0 once the connection is up.
     cookie: u64
-    /// The interface that made the connection, which also ends it.
-    interface: str
+    /// The unanswered `Disconnect` that cancels the attempt, or 0.
+    cancelling: u64 = 0
     /// Whether the device also has a Classic connection.
     classic: bool
     abandoned: bool = false
@@ -172,6 +172,7 @@ priv fn State.awaited(st: State) -> Vec<Awaited> {
     for s in st.stopping { awaited.push(Awaited { cookie: s.cookie, expect: .Nothing }) }
     for r in st.rules { if r.adding != 0 { awaited.push(Awaited { cookie: r.adding, expect: .Nothing }) } }
     for d in st.dials { if d.cookie != 0 { awaited.push(Awaited { cookie: d.cookie, expect: .Nothing }) } }
+    for d in st.dials { if d.cancelling != 0 { awaited.push(Awaited { cookie: d.cancelling, expect: .Nothing }) } }
     for h in st.hang_ups { awaited.push(Awaited { cookie: h.cookie, expect: .Nothing }) }
     awaited
 }
@@ -300,9 +301,12 @@ priv fn State.settle_seed(mut st: State, cookie: u64, outcome: Result<Answer, bl
     }
 }
 
-/// Applies the reply to a `Connect`.
+/// Applies the reply to a `Connect`, or to the `Disconnect` that cancels it.
 priv fn State.settle_dial(mut st: State, cookie: u64, outcome: Result<Answer, ble.Error>) needs { Sys } {
     for at in 0..st.dials.len() {
+        // BlueZ never answers a cancelled `Connect` on the bearer interface. Whatever it answers to the
+        // `Disconnect`, no attempt is left.
+        if st.dials[at].cancelling == cookie { st.remove_dial(at); return }
         if st.dials[at].cookie != cookie { continue }
         // Any error means that no connection came from this attempt.
         if outcome.is_err() { st.remove_dial(at); return }
@@ -352,10 +356,10 @@ priv fn State.dial_at(st: State, id: u64) -> Option<u64> {
 /// Ends a connection nobody took over, and forgets it.
 priv fn State.undo_dial(mut st: State, at: u64) needs { Sys } {
     let device = st.dials[at].device.clone()
-    let interface = st.dials[at].interface.clone()
+    let interface = hang_up_interface(st.dials[at].classic)
     let keep = st.dials[at].released || st.is_used(device)
     st.remove_dial(at)
-    if !keep { st.send_disconnect(device, interface) }
+    if !keep { let _ = st.send_disconnect(device, interface) }
 }
 
 /// Gives up an attempt, or the connection it made. Does nothing if it is over or a session uses it.
@@ -367,8 +371,14 @@ priv fn State.abandon_dial(mut st: State, id: u64) needs { Sys } {
     // Only `Device1` can cancel an attempt, but it would also end a Classic connection. In that case
     // the reply to `Connect` decides what to do.
     if st.dials[at].classic { return }
+    st.cancel_dial(at)
+}
+
+/// Cancels an unanswered attempt. BlueZ's reply frees the device for the next one.
+priv fn State.cancel_dial(mut st: State, at: u64) needs { Sys } {
     st.dials[at].released = true
-    st.send_disconnect(st.dials[at].device.clone(), DEVICE)
+    let cancelling = st.send_disconnect(st.dials[at].device.clone(), DEVICE)
+    if st.broken.is_none() { st.dials[at].cancelling = cancelling }
 }
 
 priv fn State.is_used(st: State, device: str) -> bool {
@@ -376,23 +386,34 @@ priv fn State.is_used(st: State, device: str) -> bool {
     false
 }
 
-priv fn State.send_disconnect(mut st: State, device: str, interface: str) needs { Sys } {
-    if st.broken.is_some() { return }
-    if (try send_invoke(st.bus, device, interface, "Disconnect")) is .Err(error) { st.give_up(error) }
+/// Returns the cookie of the call, or 0 if the bus connection is unusable.
+priv fn State.send_disconnect(mut st: State, device: str, interface: str) -> u64 needs { Sys } {
+    if st.broken.is_some() { return 0 }
+    match try send_invoke(st.bus, device, interface, "Disconnect") {
+        .Ok(cookie) => cookie
+        .Err(error) => { st.give_up(error); 0 }
+    }
 }
 
 /// Sends `Connect`, or registers a call that finishes when an abandoned attempt is over.
 ///
-/// `dialled` receives the attempt, to abandon if the caller fails.
+/// `dialled` receives the attempt, to abandon if the caller fails. Call this only after a snapshot
+/// that shows no Low Energy connection. `classic` comes from there too.
 priv fn State.start_dial(mut st: State, device: str, interface: str, classic: bool, mut dialled: Option<u64>, waker: std.sys.Waker) -> Step<u64> needs { Sys } fails { ble.Error } {
-    for d in st.dials {
-        if d.device != device { continue }
-        if !d.abandoned { fail .Busy }
+    for at in 0..st.dials.len() {
+        if st.dials[at].device != device { continue }
+        if !st.dials[at].abandoned { fail .Busy }
+        // The signal that would have settled this can have come while nobody watched the device, and
+        // BlueZ may never answer the old `Connect`. Its answer to a `Disconnect` is certain.
+        if st.dials[at].cancelling == 0 && !classic && !st.is_used(device) {
+            st.cancel_dial(at)
+            if st.broken is .Some(error) { fail error.clone() }
+        }
         return .Wait { ticket: st.enlist(.Undialled { device: device.clone() }, .None, waker) }
     }
     let ticket = st.start(.Invoke { path: device.clone(), interface: interface.clone(), method: "Connect" }, .None, waker)?
     st.last_dial += 1
-    st.dials.push(Dial { id: st.last_dial, device: device.clone(), cookie: st.cookie_of(ticket), interface: interface.clone(), classic })
+    st.dials.push(Dial { id: st.last_dial, device: device.clone(), cookie: st.cookie_of(ticket), classic })
     dialled = .Some(st.last_dial)
     .Take(ticket)
 }
@@ -473,7 +494,14 @@ priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
     let dial: u64 = 0
     while dial < st.dials.len() {
         // Whoever connects next owns that connection.
-        if st.dials[dial].cookie == 0 && ends_link(signal, st.dials[dial].device) { st.remove_dial(dial) } else { dial += 1 }
+        if st.dials[dial].cookie == 0 && ends_link(signal, st.dials[dial].device) { st.remove_dial(dial); continue }
+        if starts_classic_link(signal, st.dials[dial].device) { st.dials[dial].classic = true }
+        if st.dials[dial].classic && ends_all_links(signal, st.dials[dial].device) {
+            // Nothing is left that a `Disconnect` could harm, and the reply to `Connect` may never come.
+            st.dials[dial].classic = false
+            if st.dials[dial].abandoned && !st.dials[dial].released { st.cancel_dial(dial) }
+        }
+        dial += 1
     }
     let at: u64 = 0
     while at < st.sessions.len() {
@@ -926,7 +954,12 @@ priv fn request(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Calle
 
 /// Starts an operation that needs no session. It may replace a bus connection that was lost.
 priv fn open_call(state: std.sync.Shared<std.sync.Mutex<State>>, timeout: std.time.Duration) -> Caller needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
-    std.sync.Shared.with_mutex(state) { mut st => st.revive()? }
+    defer wake_finished(state)
+    std.sync.Shared.with_mutex(state) { mut st =>
+        // The bus can have gone away while nobody was looking.
+        st.catch_up()
+        st.revive()?
+    }
     Caller.open(timeout)?
 }
 
@@ -1013,7 +1046,7 @@ priv fn disconnect(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble
         .Disconnected => fail .NotConnected
         .Ready | .Discovering => {}
     }
-    let interface = link_interface(objects, device)
+    let interface = hang_up_interface(has_classic_link(objects, device)?)
     let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_disconnect(device, interface, caller.waker)? }
     let _ = wait_for(state, mut caller, ticket) catch { e => fail if e is .StaleHandle { ble.Error.DeviceNotFound } else { e } }
 }

@@ -83,13 +83,16 @@ pub fn attach(device: DeviceId, timeout: std.time.Duration) -> Session needs { C
 /// Connects to `device` over Low Energy if it is not connected, then attaches.
 ///
 /// The device must be known to the system, usually from a [[scan]]. `timeout` covers connecting and
-/// service discovery. `Error.ConnectFailed` means the device did not answer, and `Error.Busy` that
+/// service discovery. Allow a minute for an unfamiliar device, because discovery alone took over 30
+/// seconds on one that was tested. `Error.ConnectFailed` means the device did not answer, and `Error.Busy` that
 /// another connection attempt is running. Use [[Backoff]] to space out further attempts.
 ///
 /// A call that fails, times out or is cancelled also gives up the connection it was making, unless
 /// this backend has a session on it. BlueZ then forgets a device that is not paired, so the next
-/// attempt can fail with `Error.DeviceNotFound` until a scan finds the device again. Closing the session leaves the device connected, so call
-/// [[disconnect]] when nothing needs it any more.
+/// attempt can fail with `Error.DeviceNotFound` until a scan finds the device again.
+///
+/// Closing the session leaves the device connected, so call [[disconnect]] when nothing needs it any
+/// more.
 pub fn connect(device: DeviceId, timeout: std.time.Duration) -> Session needs { Central } fails { Error } {
     let id = Central.connect(device, timeout)?
     Session { id }

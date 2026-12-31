@@ -57,7 +57,8 @@ CASES += [("ends a subscription on link loss", {"burst": 2, "during_notify": "li
 CASES += [("withdraws an unanswered subscription", {"hang_notify": True}, 0, "subscribe: TimedOut\nagain: TimedOut\n", None, PROBE, "notify_hang")]
 CASES += [("reports a refused subscription", {"error": "org.bluez.Error.NotSupported"}, 0, "subscribe: Unsupported", None, PROBE, "notify_hang")]
 CASES += [("keeps streams whole under stress", {"flap": True, "up_ms": [80], "values": [[0]] * 4}, 0, "wrong: 0, enough: true", None, PROBE, "stream")]
-CASES += [("releases streams that close or fail while the link drops", {"flap": True, "up_ms": [12], "values": [[0]] * 4}, 0,
+# The short connections catch each step of opening and closing. A slow machine needs some longer ones.
+CASES += [("releases streams that close or fail while the link drops", {"flap": True, "up_ms": [12, 100], "values": [[0]] * 4}, 0,
            "wrong: 0, enough: true", None, PROBE, "stream_churn")]
 
 CASES += [("subscribes again after a stop goes unanswered", {"burst": 1, "later": [[300, 9]], "stop": "unanswered"}, 0, "values: 1,9,Overflow { lost: 1 },9\n", None, PROBE, "notify_twice")]
@@ -133,7 +134,9 @@ for bearer in (False, True):
     via = "org.bluez.Bearer.LE1" if bearer else "org.bluez.Device1"
     down = {"connected": False, "bearer": bearer, "via": {via}}
     CASES += [
-        (f"connects and disconnects through {via}", {**down, "link": {}}, 0, LINK * 2 + "disconnect: NotConnected\nunknown: DeviceNotFound\n", 2, PROBE, "connect"),
+        (f"connects and disconnects through {via}", {**down, "via": {via, "org.bluez.Device1"}, "link": {}}, 0, LINK * 2 + "disconnect: NotConnected\nunknown: DeviceNotFound\n", 2, PROBE, "connect"),
+        (f"connects again after a cancelled attempt through {via}", {**down, "via": {via, "org.bluez.Device1"}, "link": {"hang_once": True}, "linked": 1}, 0,
+         "first: TimedOut, second: Busy, third: connected\n", 0, PROBE, "connect_two"),
         (f"gives up a connection that takes too long through {via}", {**down, "via": {via, "org.bluez.Device1"}, "link": {"hang": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
     ]
 down = {"connected": False}
@@ -150,8 +153,19 @@ CASES += [
      "connect: NotConnected\n", 0, PROBE, "connect_fail"),
     ("keeps one attempt when another is refused", {**down, "link": {"hang": True}, "linked": 0}, 0, "first: TimedOut, second: Busy, third: TimedOut\n", 0, PROBE, "connect_two"),
     ("keeps a connection that a session uses", {**down, "link": {"late_reply": True}, "linked": 1}, 0, "first: TimedOut, attached: true\n", 0, PROBE, "connect_late"),
+    ("spares a Classic connection when it disconnects", {**down, "bearer": True, "classic": True, "link": {}, "via": {"org.bluez.Bearer.LE1"}}, 0,
+     LINK * 2 + "disconnect: NotConnected\nunknown: DeviceNotFound\n", 2, PROBE, "connect"),
     ("spares a Classic connection when it gives up", {**down, "bearer": True, "classic": True, "link": {"after_ms": 600}, "linked": 0, "via": {"org.bluez.Bearer.LE1"}}, 0,
      "connect: TimedOut\n", 0, PROBE, "connect_classic"),
+    ("connects again after another program cancelled the attempt", {**down, "bearer": True, "classic": True, "link": {"others_cancel_ms": 200}, "linked": 1}, 0,
+     "first: TimedOut, second: Busy, third: connected\n", 0, PROBE, "connect_two"),
+    ("connects again after a cancellation that nobody watched", {**down, "bearer": True, "classic": True, "link": {"others_cancel_ms": 800}, "linked": 1}, 0,
+     "first: TimedOut, second: connected\n", 0, PROBE, "connect_again"),
+    ("wakes a waiting attempt when another program cancels the one before", {**down, "bearer": True, "classic": True, "link": {"others_cancel_ms": 1200}, "linked": 1}, 0,
+     "first: TimedOut, second: connected\n", 0, PROBE, "connect_again"),
+    ("spares a Classic connection that came up during the attempt", {**down, "bearer": True, "link": {"never_resolves": True, "classic_joins": True}, "linked": 0, "via": {"org.bluez.Bearer.LE1"}}, 0,
+     "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ("connects again after a reply was lost", {**down, "bearer": True, "link": {"reply_lost_once": True}, "linked": 1}, 0, "first: TimedOut, joined: true, again: connected\n", 0, PROBE, "connect_lost"),
     ("ends a session that joined during a disconnect", {"link": {"down_ms": 500}}, 0, "disconnected: true, attached: false\n", 0, PROBE, "connect_race"),
     ("disconnects one device and keeps the other", {"other": True, "link": {}}, 0, "attached: false true, other: 57\n", 1, PROBE, "connect_other"),
     ("reports a device that vanished before a disconnect", {"link": {"disconnect_error": "org.freedesktop.DBus.Error.UnknownObject"}}, 0, "disconnect: DeviceNotFound\n", 0, PROBE, "connect_gone"),
@@ -191,7 +205,10 @@ def run_case(case):
                 if fake.stdout.readline().strip() != "ready":
                     return name, "the fake BlueZ did not start"
             start = time.monotonic()
-            got = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=30)
+            try:
+                got = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired as stuck:
+                return name, f"no exit after 30 s, output:\n{stuck.stdout!r}"
             took = time.monotonic() - start
             lines = open(log).read().split()
             calls = [line for line in lines if "=" not in line]
@@ -246,7 +263,7 @@ def run_case(case):
     stress = args in (["stress"], ["stream"], ["stream_churn"])
     if notifies and notifiers[-1] != 0:
         return name, f"notification sessions leaked: {notifiers[-20:]}"
-    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 8 if args and args[0] in ("connect_cancel", "connect_shared", "connect_two", "connect_late", "connect_race", "connect_other", "connect_fail") else 4) for count in rules) or (stress and rules[-1] != 0):
+    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 8 if args and args[0] in ("connect_cancel", "connect_shared", "connect_two", "connect_late", "connect_race", "connect_other", "connect_fail", "connect_again", "connect_lost") else 4) for count in rules) or (stress and rules[-1] != 0):
         return name, f"match rules leaked: {rules[-20:]}"
     if args == ["parallel"] and not 390 < int(output.split("took: ")[1]) < 700:
         return name, f"reads did not overlap:\n{output}"
@@ -259,9 +276,13 @@ def run_case(case):
     return name, None
 
 
-def bus_restart(daemon_first):
-    """Replaces the whole bus while a program holds a connection to it."""
-    name = "opens a new bus connection after losing one" + (" at once" if daemon_first else "")
+def bus_restart(order):
+    """Replaces the whole bus while a program holds a connection to it.
+
+    With "idle", the bus goes last, while the program does nothing.
+    """
+    name = f"opens a new bus connection after losing one ({order})"
+    daemon_first = order == "bus first"
     with tempfile.TemporaryDirectory() as tmp:
         running, address = [], f"unix:path={tmp}/bus"
         env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address, BLE_PRIVATE_BUS="1")
@@ -283,9 +304,14 @@ def bus_restart(daemon_first):
             bring_up()
             probe = subprocess.Popen([PROBE, "bus_restart"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             seen = probe.stdout.readline()
+            if order == "idle":
+                running[-1].kill()
+                running.pop().wait()
+                seen += "".join(probe.stdout.readline() for _ in range(3))
             tear_down()
             os.unlink(f"{tmp}/bus") if os.path.exists(f"{tmp}/bus") else None
-            seen += "".join(probe.stdout.readline() for _ in range(3))
+            if order != "idle":
+                seen += "".join(probe.stdout.readline() for _ in range(3))
             bring_up()
             seen += probe.communicate("go\n", timeout=30)[0]
         finally:
@@ -309,7 +335,7 @@ def no_bus():
 
 
 with ThreadPoolExecutor(8) as pool:
-    results = list(pool.map(run_case, CASES)) + [no_bus(), bus_restart(False), bus_restart(True), probe_guard()]
+    results = list(pool.map(run_case, CASES)) + [no_bus(), bus_restart("bus last"), bus_restart("bus first"), bus_restart("idle"), probe_guard()]
 failed = 0
 for name, problem in results:
     print(f"{'FAIL' if problem else 'ok  '} {name}" + (f"\n{problem}" if problem else ""))

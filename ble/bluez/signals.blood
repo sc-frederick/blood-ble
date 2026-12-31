@@ -117,6 +117,21 @@ priv fn ends_link(signal: Signal, device: str) -> bool {
     }
 }
 
+/// Reports whether `signal` says that `device` now has a Classic connection.
+priv fn starts_classic_link(signal: Signal, device: str) -> bool {
+    if signal is .PropertiesChanged { path, interface, changed, .. } {
+        if path != device || interface != BEARER_CLASSIC { return false }
+        for p in changed { if p.name == "Connected" && p.value == .Flag(true) { return true } }
+    }
+    false
+}
+
+/// Reports whether `signal` says that `device` has no connection left, of either kind.
+priv fn ends_all_links(signal: Signal, device: str) -> bool {
+    if signal is .PropertiesChanged { interface, .. } { if interface != DEVICE { return false } }
+    ends_link(signal, device)
+}
+
 /// Reports whether `signal` could make a snapshot of `device` out of date.
 priv fn concerns(signal: Signal, device: str) -> bool {
     match signal {

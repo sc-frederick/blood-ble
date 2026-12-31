@@ -199,7 +199,7 @@ priv fn parse_advertisement(o: Object) -> Option<ble.Advertisement> fails { ble.
     })
 }
 
-/// The interface that connects and disconnects `device`.
+/// The interface that connects `device`.
 ///
 /// `Device1` picks a transport itself on dual-mode devices, so prefer the Low Energy one if BlueZ
 /// exposes it.
@@ -207,6 +207,12 @@ priv fn link_interface(objects: [Object], device: str) -> str {
     for o in objects { if o.path == device && o.interface(BEARER_LE).is_some() { return BEARER_LE } }
     DEVICE
 }
+
+/// The interface that ends a Low Energy connection.
+///
+/// `Device1` ends every connection of a device. The Low Energy interface spares a Classic one, but
+/// BlueZ 5.88 never answers there if the device has a random address, and the connection stays.
+priv fn hang_up_interface(classic: bool) -> str { if classic { BEARER_LE } else { DEVICE } }
 
 /// Reports whether BlueZ shows only a Classic interface for this device.
 priv fn is_classic_only(device: Object) -> bool {

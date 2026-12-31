@@ -16,7 +16,7 @@ priv fn print_level(level: u8) needs { std.sys.Stdio } fails { ble.Error } {
 
 /// Connects and prints values until something fails or `limit` values have arrived in total.
 priv fn listen(device: ble.DeviceId, mut received: u64, limit: u64) needs { ble.Central, std.sys.Stdio } fails { ble.Error } {
-    let session = ble.connect(device, std.time.seconds(30))?
+    let session = ble.connect(device, std.time.seconds(60))?
     defer session.close()
     let found = ble.find_characteristics(session.services()?, ble.uuid16(0x180f), ble.uuid16(0x2a19))
     if found.is_empty() { fail .Unsupported { detail: "the device has no battery level" } }

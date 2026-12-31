@@ -240,6 +240,31 @@ priv fn probe_connect_late() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.C
     0
 }
 
+/// Gives up an attempt, does nothing for a while, then connects again.
+priv fn probe_connect_again() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let first = connect_result(device, std.time.millis(600))
+    std.sys.Clock.sleep(std.time.millis(400))
+    std.sys.Stdio.write_out("first: $first, second: ${connect_result(device, SOON)}\n")?
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// A session joins a connection whose own caller got no reply. After a disconnect, connecting must work again.
+priv fn probe_connect_lost() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let result = scope {
+        let first = fork { connect_result(device, std.time.millis(600)) }
+        std.sys.Clock.sleep(std.time.millis(350))
+        let joined = (try ble.Central.attach(device, SOON)).is_ok()
+        "first: ${first.join_ok()}, joined: $joined"
+    }
+    ble.disconnect(device, SOON)?
+    std.sys.Stdio.write_out("$result, again: ${connect_result(device, SOON)}\n")?
+    let _ = ble.Central.adapters()?
+    0
+}
+
 /// Gives up on a device that also has a Classic connection. The Low Energy one comes up afterwards.
 priv fn probe_connect_classic() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
     std.sys.Stdio.write_out("connect: ${connect_result(scripted_device()?, std.time.millis(300))}\n")?
