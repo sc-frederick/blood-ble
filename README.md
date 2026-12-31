@@ -146,7 +146,7 @@ Run `blood map 'ble.*' --docs` to list the whole API. `--dev` avoids an optimize
 
 `tools/check.sh` runs every check that needs no Bluetooth hardware. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change, [AGENTS.md](AGENTS.md) has the repository rules, [DESIGN.md](DESIGN.md) explains the architecture, and [hardware testing](docs/hardware-testing.md) covers real devices. [`tests/bluez`](tests/bluez/README.md) runs the hardware suite against other BlueZ versions on a throwaway virtual machine.
 
-Most of the code, tests and documentation were written with Claude, an AI model, as the commit history shows. The hardware results come from runs on real devices.
+The hardware results come from runs on real devices.
 
 ## License
 
