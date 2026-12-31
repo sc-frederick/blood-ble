@@ -1,0 +1,111 @@
+/// Checks every interleaving of link loss, reconnection and reads in a small model of the backend.
+///
+/// The model covers the protocol in `live.blood`, not its code: BlueZ appends signals and replies
+/// to one ordered queue, and the backend takes them in order. `tests/bus` checks the real code.
+namespace ble.bluez
+
+priv const MAX_LINKS: u64 = 3
+
+/// A message on its way to the backend. `link` numbers the connection it is about.
+@derive(Copy, Eq, Hash, Show)
+priv enum Note { Lost, Value { link: u64 } }
+
+@derive(Eq, Hash, Show)
+priv struct Race {
+    /// The current or latest connection.
+    link: u64 = 1
+    up: bool = true
+    queue: Vec<Note> = []
+    /// Whether BlueZ still has to answer a read.
+    asked: bool = false
+    /// Whether the application still awaits a read. The session always belongs to link 1.
+    waiting: bool = false
+    attached: bool = true
+    returned: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { Drop, Reconnect, Ask, Answer, Receive }
+
+/// `ignores_signals` plants the bug this protocol exists to prevent.
+@derive(Copy)
+priv struct RaceModel { ignores_signals: bool }
+
+impl verify.Model<Race, Move> for RaceModel {
+    fn init(m: RaceModel, mut out: Vec<Race>) {
+        let _ = m
+        out.push(Race {})
+    }
+    fn actions(m: RaceModel, s: Race, mut out: Vec<Move>) {
+        let _ = m
+        if s.up { out.push(.Drop) }
+        if !s.up && s.link < MAX_LINKS { out.push(.Reconnect) }
+        if s.attached && !s.waiting && s.returned.is_none() { out.push(.Ask) }
+        // Object paths are reused, so BlueZ answers from whichever connection is up.
+        if s.asked && s.up { out.push(.Answer) }
+        if !s.queue.is_empty() { out.push(.Receive) }
+    }
+    fn step(m: RaceModel, s: Race, a: Move) -> Option<Race> {
+        let next = s.clone()
+        match a {
+            .Drop => {
+                next.up = false
+                next.queue.push(.Lost)
+            }
+            .Reconnect => {
+                next.up = true
+                next.link += 1
+            }
+            .Ask => {
+                next.asked = true
+                next.waiting = true
+            }
+            .Answer => {
+                next.asked = false
+                next.queue.push(.Value { link: s.link })
+            }
+            .Receive => {
+                let note = s.queue[0]
+                next.queue = s.queue.slice(1, s.queue.len())
+                match note {
+                    .Lost => {
+                        if !m.ignores_signals {
+                            next.attached = false
+                            next.waiting = false
+                        }
+                    }
+                    .Value { link } => {
+                        if s.waiting {
+                            next.waiting = false
+                            next.returned = .Some(link)
+                        }
+                    }
+                }
+            }
+        }
+        .Some(next)
+    }
+    fn check(m: RaceModel, s: Race, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.returned is .Some(link) {
+            if link != 1 { broken.push(verify.FailureId.invariant("state", .Custom("read_crossed_connections"))) }
+        }
+    }
+}
+
+impl verify.Named<Move> for RaceModel {
+    fn action_name(m: RaceModel, a: Move) -> str {
+        let _ = m
+        match a { .Drop => "drop", .Reconnect => "reconnect", .Ask => "ask", .Answer => "answer", .Receive => "receive" }
+    }
+}
+
+test "a read never returns a value from a later connection" {
+    let explored = verify.spec<RaceModel, Race, Move>(RaceModel { ignores_signals: false }).try_explore(.{ name: "session" })
+    explored.verdict.assert_proved()
+}
+
+test "the model catches a backend that ignores link loss" {
+    let explored = verify.spec<RaceModel, Race, Move>(RaceModel { ignores_signals: true }).try_explore(.{ name: "session" })
+    explored.verdict.assert_violated()
+}

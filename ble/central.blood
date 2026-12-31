@@ -9,7 +9,11 @@ namespace ble
 ///
 /// Every backend keeps these promises:
 /// - No operation pairs, connects or disconnects a device.
-/// - Ids from an ended session fail with `Error.StaleHandle`.
+/// - A session ends when its connection drops, its device or attributes disappear, or the
+///   Bluetooth service restarts. It never resumes, even if the device reconnects at once.
+/// - Ids from an ended session fail with `Error.StaleHandle`. A read never returns a value from a
+///   later connection, and a read in progress fails as soon as the backend learns that the
+///   session ended.
 /// - `detach` accepts a session that has already ended.
 pub shareable service Central {
     /// Lists local adapters.
@@ -22,6 +26,8 @@ pub shareable service Central {
     fn services(session: SessionId) -> Vec<Service> fails { Error }
     /// Reads a characteristic's current value from the peripheral.
     fn read(characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { Error }
+    /// Reports whether a session is still usable. The answer can change at any time.
+    fn is_attached(session: SessionId) -> bool
     /// Ends a session. The device stays connected.
     fn detach(session: SessionId)
 }
@@ -49,6 +55,11 @@ pub fn Session.services(s: Session) -> Vec<Service> needs { Central } fails { Er
 pub fn Session.read(s: Session, characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Central } fails { Error } {
     if characteristic.session() != s.id { fail .StaleHandle }
     Central.read(characteristic, timeout)?
+}
+
+/// Reports whether the session is still usable. After `false`, close it and attach again.
+pub fn Session.is_attached(s: Session) -> bool needs { Central } {
+    Central.is_attached(s.id)
 }
 
 /// Ends the session and leaves the device connected.

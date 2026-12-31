@@ -1,0 +1,62 @@
+/// Which BlueZ signals end a session. Pure code, tested with fixtures.
+namespace ble.bluez
+
+priv const BLUEZ: str = "org.bluez"
+
+/// A signal, already copied out of its message.
+@derive(Eq, Show)
+priv enum Signal {
+    PropertiesChanged { path: str, interface: str, changed: Vec<Property>, invalidated: Vec<str> }
+    InterfacesRemoved { path: str, interfaces: Vec<str> }
+    /// A bus name gained, lost or changed its owner.
+    OwnerChanged { name: str }
+}
+
+/// The match rules a session on `device` needs. `device` must satisfy [[is_object_path]].
+///
+/// The rules are narrow because signals queue up while the application is not using the backend.
+priv fn watch_rules(device: str) -> Vec<str> {
+    let removed = "type='signal',sender='$BLUEZ',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'"
+    [
+        "type='signal',sender='$BLUEZ',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='$device'",
+        "$removed,arg0path='$device'",
+        "$removed,arg0path='$device/'",
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$BLUEZ'",
+    ]
+}
+
+/// Checks the D-Bus object path syntax, which also makes `path` safe inside a match rule.
+priv fn is_object_path(path: str) -> bool {
+    if !path.starts_with("/") || path.ends_with("/") { return false }
+    let previous: u8 = 0
+    for b in std.bytes.of_str(path) {
+        let allowed = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '/'
+        if !allowed || (b == '/' && previous == '/') { return false }
+        previous = b
+    }
+    true
+}
+
+/// Reports whether `signal` means that handles from a session on `device` can no longer be trusted.
+///
+/// Any doubt ends the session, because BlueZ can reuse every object path after a reconnect.
+priv fn ends_session(signal: Signal, device: str) -> bool {
+    match signal {
+        .PropertiesChanged { path, interface, changed, invalidated } => {
+            if path != device { return false }
+            let watched: Vec<str> = if interface == DEVICE { ["Connected", "ServicesResolved"] } else if interface == BEARER_LE { ["Connected"] } else { [] }
+            for name in watched {
+                if invalidated.contains(name) { return true }
+                for p in changed {
+                    if p.name == name && p.value != .Flag(true) { return true }
+                }
+            }
+            false
+        }
+        .InterfacesRemoved { path, interfaces } => {
+            if path == device { return interfaces.contains(DEVICE) || interfaces.contains(BEARER_LE) }
+            path.starts_with("$device/") && (interfaces.contains(GATT_SERVICE) || interfaces.contains(GATT_CHARACTERISTIC))
+        }
+        .OwnerChanged { name } => name == BLUEZ
+    }
+}

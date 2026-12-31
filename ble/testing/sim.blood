@@ -26,6 +26,8 @@ pub struct Peripheral {
 pub shareable service Control {
     /// Drops the device's connection and ends its sessions, as real link loss does.
     fn disconnect(address: str)
+    /// Connects the device over Low Energy. Sessions that ended stay ended.
+    fn reconnect(address: str)
     /// Makes the next read fail with `error`. Queued failures are used in order.
     fn fail_next_read(error: ble.Error)
     /// Counts sessions that are still attached.
@@ -134,6 +136,11 @@ priv fn World.disconnect(mut w: World, address: str) {
     w.sessions.retain { s => s.peripheral != at }
 }
 
+priv fn World.reconnect(mut w: World, address: str) {
+    let .Some(at) = w.find(address) else { return }
+    w.peripherals[at].link = .LowEnergy
+}
+
 /// Simulates one powered adapter and `peripherals`. Each `provide` starts from fresh state.
 ///
 /// Timeouts are accepted and never expire, because every operation finishes at once.
@@ -157,11 +164,17 @@ pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control {
         let _ = timeout
         std.sync.Shared.with_mutex(world) { mut w => w.read(characteristic)? }
     }
+    fn is_attached(session: ble.SessionId) -> bool {
+        std.sync.Shared.with_mutex(world) { mut w => (try w.peripheral_of(session)).is_ok() }
+    }
     fn detach(session: ble.SessionId) {
         std.sync.Shared.with_mutex(world) { mut w => w.detach(session) }
     }
     fn disconnect(address: str) {
         std.sync.Shared.with_mutex(world) { mut w => w.disconnect(address) }
+    }
+    fn reconnect(address: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.reconnect(address) }
     }
     fn fail_next_read(error: ble.Error) {
         std.sync.Shared.with_mutex(world) { mut w => w.read_failures.push_back(error.clone()) }

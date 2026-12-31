@@ -53,9 +53,17 @@ test "link loss stales the session and blocks attaching" {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let level = session.services()?[0].characteristics[0].id
+        assert session.is_attached()
         Control.disconnect(ADDRESS)
+        assert !session.is_attached()
         assert (try session.read(level, soon())) == .Err(.StaleHandle)
         assert (try ble.Central.attach(id(), soon())) == .Err(.NotConnected)
+        Control.reconnect(ADDRESS)
+        assert !session.is_attached()
+        assert (try session.read(level, soon())) == .Err(.StaleHandle)
+        let next = ble.attach(id(), soon())?
+        defer next.close()
+        assert next.read(next.services()?[0].characteristics[0].id, soon())? == [80]
     }
 }
 

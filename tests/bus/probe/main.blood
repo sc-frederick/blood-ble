@@ -1,0 +1,43 @@
+/// Reads the first characteristic of the only device twice in one session, then attaches again and
+/// reads once more. Prints one line per step. Exits with 1 if the first read fails.
+namespace bus_probe
+
+priv fn outcome(session: ble.Session, id: ble.CharacteristicId) -> str needs { ble.Central } {
+    match try session.read(id, std.time.seconds(3)) {
+        .Ok(value) => std.text.join(["$b" for b in value], ",")
+        .Err(.StaleHandle) => "StaleHandle"
+        .Err(.TimedOut) => "TimedOut"
+        .Err(error) => "$error"
+    }
+}
+
+priv fn first_characteristic(session: ble.Session) -> ble.CharacteristicId needs { ble.Central } fails { ble.Error } {
+    session.services()?[0].characteristics[0].id
+}
+
+priv fn probe() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let device = ble.Central.devices()?[0].id.clone()
+    {
+        let session = ble.attach(device, std.time.seconds(5))?
+        defer session.close()
+        let id = first_characteristic(session)?
+        let first = outcome(session, id)
+        std.sys.Stdio.write_out("first: $first\n")?
+        if first == "StaleHandle" || first == "TimedOut" { return 1 }
+        std.sys.Stdio.write_out("second: ${outcome(session, id)}\n")?
+        std.sys.Stdio.write_out("attached: ${session.is_attached()}\n")?
+    }
+    let session = ble.attach(device, std.time.seconds(5))?
+    defer session.close()
+    std.sys.Stdio.write_out("again: ${outcome(session, first_characteristic(session)?)}\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { provide { ble.bluez.Live } { probe()? } } catch {
+            std.sys.IoError { .. } => 1
+            e => { std.sys.Stdio.eprintln("bus_probe: $e"); 1 }
+        }
+    }
+}

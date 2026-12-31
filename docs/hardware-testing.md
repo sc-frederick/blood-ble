@@ -15,3 +15,8 @@ Do not commit the output. It contains addresses and device names.
 | Date | System | Peripheral | Result |
 | --- | --- | --- | --- |
 | 2026-12-30 | Arch Linux x86-64, BlueZ 5.88, systemd 262.2, Blood 0.0.28, `--dev` build | Commercial LE wearable, bonded | Three runs each read 100%, matching BlueZ. The monitor showed three `Value` changes and no connection changes. A Bluetooth Classic headset stayed connected. |
+| 2026-12-30 | Same system, Clang 22.1.8 release build, with session signals | Same peripheral | Three runs each read 100%. The monitor showed three `Value` changes and no connection changes. |
+
+## Not yet tested on hardware
+
+Link loss needs the peripheral to disconnect, so get its owner's permission first. Attach, carry the peripheral out of range or turn it off, bring it back, and check that a read with the old id fails with `StaleHandle` and a new session works.

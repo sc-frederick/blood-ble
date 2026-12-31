@@ -14,7 +14,7 @@ fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central }
 }
 ```
 
-Closing a session leaves the device connected. The library never pairs, connects or disconnects a device.
+A session ends if the device disconnects, and its ids then fail with `StaleHandle`, even after a reconnect. Closing a session leaves the device connected. The library never pairs, connects or disconnects a device.
 
 ## Packages
 

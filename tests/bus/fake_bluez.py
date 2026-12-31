@@ -24,12 +24,12 @@ XML = """<node>
   <arg type="a{sv}" direction="in"/><arg type="ay" direction="out"/></method></interface>
 </node>"""
 values = scenario.get("values", [[57]])
-polls = 0
+connected = scenario.get("connected", True)
+resolved = "resolve_after_ms" not in scenario
+reads = 0
 
 
 def objects():
-    global polls
-    polls += 1
     v = GLib.Variant
     tree = {
         ADAPTER: {"org.bluez.Adapter1": {
@@ -40,8 +40,8 @@ def objects():
             "org.bluez.Device1": {
                 "Adapter": v("o", ADAPTER), "Address": v("s", "C0:00:00:00:00:01"),
                 "AddressType": v("s", "random"), "Alias": v("s", "Sensor \u00e9"),
-                "Paired": v("b", True), "Connected": v("b", scenario.get("connected", True)),
-                "ServicesResolved": v("b", polls > scenario.get("polls_until_resolved", 0)),
+                "Paired": v("b", True), "Connected": v("b", connected),
+                "ServicesResolved": v("b", resolved),
                 "UUIDs": v("as", ["0000180f" + BASE]), "RSSI": v("n", -40),
                 "ManufacturerData": v("a{qv}", {0xFFFF: v("ay", [1, 2])}), "TxPower": v("n", 4)}},
         SERVICE: {"org.bluez.GattService1": {
@@ -56,18 +56,80 @@ def objects():
 held = []
 
 
-def on_call(_bus, _sender, path, _interface, method, _args, call):
+def emit(path, interface, member, signature, *args):
+    bus.emit_signal(None, path, interface, member, GLib.Variant(signature, args))
+
+
+def changed(interface, name, value, path=DEVICE):
+    emit(path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)",
+         interface, {name: GLib.Variant("b", value)}, [])
+
+
+def removed(path, interface):
+    emit("/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", "(oas)", path, [interface])
+
+
+def act(event):
+    """Announces one change the way BlueZ does. The object tree always ends up connected again."""
+    if event == "link_loss":
+        changed("org.bluez.Device1", "Connected", False)
+        changed("org.bluez.Device1", "Connected", True)
+    elif event == "le_link_loss":
+        changed("org.bluez.Bearer.LE1", "Connected", False)
+    elif event == "services_lost":
+        changed("org.bluez.Device1", "ServicesResolved", False)
+    elif event == "device_removed":
+        removed(DEVICE, "org.bluez.Device1")
+    elif event == "service_removed":
+        removed(SERVICE, "org.bluez.GattService1")
+    elif event == "restart":
+        for flags in ("ReleaseName", "RequestName"):
+            args = GLib.Variant("(s)", ("org.bluez",)) if flags == "ReleaseName" else GLib.Variant("(su)", ("org.bluez", 0))
+            bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", flags, args, None, 0, -1, None)
+    elif event == "unrelated":
+        changed("org.bluez.Device1", "Connected", False, path=DEVICE[:-1] + "2")
+        changed("org.bluez.Bearer.BREDR1", "Connected", False)
+        changed("org.bluez.Device1", "Trusted", False)
+        removed(DEVICE + "/sep1", "org.bluez.MediaEndpoint1")
+    return False
+
+
+def resolve():
+    global resolved
+    resolved = True
+    changed("org.bluez.Device1", "ServicesResolved", True)
+    return False
+
+
+def count_rules(client):
+    """How many match rules the bus holds for `client`. Leaked subscriptions show up here."""
+    reply = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Debug.Stats",
+                          "GetConnectionStats", GLib.Variant("(s)", (client,)), None, 0, -1, None)
+    return reply.unpack()[0]["MatchRules"]
+
+
+def on_call(_bus, sender, path, _interface, method, _args, call):
+    global reads
+    reads += method == "ReadValue"
     log.write(method + "\n")
     if method == "GetManagedObjects":
+        log.write(f"rules={count_rules(sender)}\n")
         call.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects(),)))
     elif scenario.get("error"):
         call.return_dbus_error(scenario["error"], "scripted failure")
     elif scenario.get("hang"):
         held.append(call)
+        if scenario.get("during_read"):
+            GLib.timeout_add(200, act, scenario["during_read"])
     elif scenario.get("crash"):
         os._exit(0)
     else:
+        # Signals sent before the reply, as when a device reconnects while a read is queued.
+        if reads == 2 and scenario.get("before_second_reply"):
+            act(scenario["before_second_reply"])
         call.return_value(GLib.Variant("(ay)", (values[int(path[-4:], 16) - 2],)))
+        if reads == 1 and scenario.get("after_first_read"):
+            act(scenario["after_first_read"])
 
 
 bus = Gio.DBusConnection.new_for_address_sync(
@@ -79,4 +141,7 @@ if not scenario.get("unexported"):
     for i in range(len(values)):
         bus.register_object(f"{SERVICE}/char{i + 2:04x}", characteristic, on_call, None, None)
 Gio.bus_own_name_on_connection(bus, "org.bluez", Gio.BusNameOwnerFlags.NONE, lambda *_: print("ready", flush=True), None)
+if not resolved:
+    # Counted from startup, so the example is waiting by then.
+    GLib.timeout_add(scenario["resolve_after_ms"], resolve)
 GLib.MainLoop().run()

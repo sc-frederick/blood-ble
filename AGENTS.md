@@ -8,6 +8,7 @@ Read [DESIGN.md](DESIGN.md) first. For Blood itself, use `blood guide` and the s
 export PATH="$HOME/.blood/bin:$PATH"
 blood test             # inner loop
 tools/check.sh         # before every commit
+tools/check.sh --release  # optimized builds, needs a safe Clang (docs/upstream.md)
 ```
 
 `workspace.blood` pins the compiler. When you change the version, update `BLOOD_VERSION` in `.github/workflows/check.yml` and recheck every entry in [docs/upstream.md](docs/upstream.md).
@@ -16,7 +17,7 @@ tools/check.sh         # before every commit
 
 - `ble` has no platform code, host access or FFI.
 - Only `ble/bluez/sd_bus.blood` calls C. Keep pointers and messages inside that file, and copy borrowed data before releasing its message.
-- `ble/bluez/objects.blood` is pure. Test BlueZ behavior there with fixtures when you can.
+- `ble/bluez/objects.blood` and `ble/bluez/signals.blood` are pure. Test BlueZ behavior there with fixtures when you can.
 - A change to what `ble.Central` promises must reach `ble.bluez`, `ble.testing` and both test suites.
 - Do not shell out to `bluetoothctl` or other tools from library code.
 - Vendor-specific UUIDs, commands and protocols belong in applications.

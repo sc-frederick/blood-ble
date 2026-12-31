@@ -1,10 +1,10 @@
 /// The only file in this repository that calls C.
 ///
 /// Trust boundary:
-/// - The rest of the package uses four functions: [[open_bus]], [[close_bus]], [[fetch_objects]] and
-///   [[read_characteristic]]. A `sd_bus_message *` never leaves this file.
+/// - The rest of the package sends with the `send_*` functions and receives with [[poll_bus]] and
+///   [[wait_bus]]. They exchange ordinary Blood values. A `sd_bus_message *` never leaves this file.
 /// - Text and bytes borrowed from a message are copied before the message is released.
-/// - No C callbacks are registered. [[Bus.call]] pulls messages with `sd_bus_process` and matches
+/// - No C callbacks are registered. [[poll_bus]] pulls messages with `sd_bus_process` and matches
 ///   replies by cookie, so foreign code never calls into Blood.
 /// - Basic values are read into a zeroed `u64`. That is correct on little-endian targets, which are
 ///   the only ones Blood supports.
@@ -24,16 +24,20 @@ pub shareable extern service Sys {
     priv fn open_system(mut out: Option<RawBus>) -> i32 = "sd_bus_open_system"
     priv fn close(bus: RawBus) -> u64 = "sd_bus_flush_close_unref"
     priv fn send(bus: RawBus, m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_send"
+    priv fn send_no_reply(bus: RawBus, m: RawMessage, cookie: Option<std.ffi.MutPtr<u64>>) -> i32 = "sd_bus_send"
     priv fn process(bus: RawBus, mut out: Option<RawMessage>) -> i32 = "sd_bus_process"
     priv fn wait(bus: RawBus, timeout_usec: u64) -> i32 = "sd_bus_wait"
 
     priv fn new_call(bus: RawBus, mut out: Option<RawMessage>, destination: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
     priv fn set_auto_start(m: RawMessage, on: i32) -> i32 = "sd_bus_message_set_auto_start"
     priv fn unref(m: RawMessage) -> u64 = "sd_bus_message_unref"
+    priv fn append_text(m: RawMessage, kind: u8, text: std.ffi.CStr) -> i32 = "sd_bus_message_append_basic"
     priv fn open_container(m: RawMessage, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_open_container"
     priv fn close_container(m: RawMessage) -> i32 = "sd_bus_message_close_container"
 
     priv fn reply_cookie(m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_message_get_reply_cookie"
+    priv fn is_signal(m: RawMessage, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_is_signal"
+    priv fn path(m: RawMessage) -> u64 = "sd_bus_message_get_path"
     priv fn error(m: RawMessage) -> u64 = "sd_bus_message_get_error"
     priv fn peek(m: RawMessage, mut kind: u8, mut contents: u64) -> i32 = "sd_bus_message_peek_type"
     priv fn enter(m: RawMessage, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_enter_container"
@@ -103,11 +107,11 @@ priv fn Message.release(move m: Message) needs { Sys } {
     let _ = Sys.unref(raw)
 }
 
-/// Builds a call to BlueZ that never starts the Bluetooth daemon as a side effect.
-priv fn Bus.new_call(bus: Bus, path: str, interface: str, member: str) -> Message needs { Sys } fails { ble.Error } {
+/// Builds a call that never starts its destination as a side effect.
+priv fn Bus.new_call(bus: Bus, destination: str, path: str, interface: str, member: str) -> Message needs { Sys } fails { ble.Error } {
     provide { std.mem.Arena } {
         let out: Option<RawMessage> = .None
-        let result = Sys.new_call(bus.raw, mut out, c"org.bluez", c_text(path)?, c_text(interface)?, c_text(member)?)
+        let result = Sys.new_call(bus.raw, mut out, c_text(destination)?, c_text(path)?, c_text(interface)?, c_text(member)?)
         check(result, "creating the $member call")?
         let .Some(raw) = out else { fail .Backend { code: "sd-bus", detail: "no message was created" } }
         let _ = Sys.set_auto_start(raw, 0)
@@ -125,42 +129,96 @@ priv fn Message.append_no_options(m: Message) needs { Sys } fails { ble.Error } 
     let _ = check(Sys.close_container(m.raw), "adding call options")?
 }
 
-/// Sends `call` and waits until `deadline_ns` on the monotonic clock for its reply.
-///
-/// Unrelated messages are dropped, including late replies to calls that timed out.
-priv fn Bus.call(bus: Bus, move call: Message, deadline_ns: u64) -> Message needs { Sys, std.sys.Clock } fails { ble.Error } {
+/// Sends `call` and returns the cookie its reply will carry. Cookies are never zero.
+priv fn Bus.send(bus: Bus, move call: Message) -> u64 needs { Sys } fails { ble.Error } {
     defer Message.release(move call)
     let cookie: u64 = 0
     check(Sys.send(bus.raw, call.raw, mut cookie), "sending a D-Bus call")?
-    while true {
-        let incoming: Option<RawMessage> = .None
-        let progress = check(Sys.process(bus.raw, mut incoming), "reading from the system bus")?
-        if incoming is .Some(raw) {
-            let answers: u64 = 0
-            if Sys.reply_cookie(raw, mut answers) >= 0 && answers == cookie {
-                return take_reply(Message { raw })?
-            }
-            let _ = Sys.unref(raw)
-        }
-        let now = std.sys.Clock.now()
-        if now >= deadline_ns { fail .TimedOut }
-        if progress == 0 {
-            let waited = Sys.wait(bus.raw, (deadline_ns - now) / 1000 + 1)
-            if waited != -4 { check(waited, "waiting for the system bus")? } // EINTR: try again
-        }
-    }
-    fail .TimedOut
+    cookie
 }
 
-/// Passes a successful reply through and turns an error reply into a failure.
-priv fn take_reply(move m: Message) -> Message needs { Sys } fails { ble.Error } {
-    let failure = m.failure() catch { e => .Some(e) }
-    if failure is .Some(error) {
-        let owned = error.clone()
-        Message.release(move m)
-        fail owned
+/// How to decode an awaited reply.
+@derive(Copy, Eq, Show)
+priv enum Expect { Objects, Bytes, Nothing }
+
+priv enum Answer { Objects(Vec<Object>), Bytes(Vec<u8>), Done }
+
+/// The result of handling at most one message.
+priv enum Incoming {
+    /// Nothing is pending. Wait before polling again.
+    Idle
+    /// Something unrelated was handled, such as a late reply to a call that timed out.
+    Skipped
+    /// The awaited call succeeded.
+    Answered(Answer)
+    /// The awaited call failed.
+    Refused(ble.Error)
+    Signalled(Signal)
+}
+
+/// Handles at most one message without blocking. `awaiting` is a cookie, or 0 to await no reply.
+///
+/// Messages from one sender arrive in the order it sent them, so a caller that handles every
+/// signal before the awaited reply knows what BlueZ had announced when it replied.
+///
+/// Fails only when the bus connection is unusable or a signal cannot be decoded.
+priv fn poll_bus(bus: Bus, awaiting: u64, expect: Expect) -> Incoming needs { Sys } fails { ble.Error } {
+    let incoming: Option<RawMessage> = .None
+    let progress = check(Sys.process(bus.raw, mut incoming), "reading from the system bus")?
+    let .Some(raw) = incoming else { return if progress == 0 { .Idle } else { .Skipped } }
+    let m = Message { raw }
+    defer Message.release(move m)
+    let answers: u64 = 0
+    if Sys.reply_cookie(raw, mut answers) >= 0 {
+        if awaiting == 0 || answers != awaiting { return .Skipped }
+        let answer = try m.read_answer(expect)
+        return match move answer {
+            .Ok(value) => .Answered(value)
+            .Err(error) => .Refused(error)
+        }
     }
-    m
+    if m.read_signal()? is .Some(signal) { .Signalled(signal.clone()) } else { .Skipped }
+}
+
+/// Blocks until the bus has something to handle or `timeout_ns` passes.
+priv fn wait_bus(bus: Bus, timeout_ns: u64) needs { Sys } fails { ble.Error } {
+    let waited = Sys.wait(bus.raw, timeout_ns / 1000 + 1)
+    if waited != -4 { let _ = check(waited, "waiting for the system bus")? } // EINTR: the caller polls again
+}
+
+priv fn Message.read_answer(m: Message, expect: Expect) -> Answer needs { Sys } fails { ble.Error } {
+    if m.failure()? is .Some(error) { fail error.clone() }
+    match expect {
+        .Objects => .Objects(m.read_objects()?)
+        .Bytes => .Bytes(m.read_bytes()?)
+        .Nothing => .Done
+    }
+}
+
+/// Decodes the signals [[watch_rules]] asks for. Others give `.None`.
+priv fn Message.read_signal(m: Message) -> Option<Signal> needs { Sys } fails { ble.Error } {
+    if Sys.is_signal(m.raw, c"org.freedesktop.DBus.Properties", c"PropertiesChanged") > 0 {
+        let interface = m.text('s')?
+        let changed = m.read_properties()?
+        return .Some(.PropertiesChanged { path: copy_text(Sys.path(m.raw))?, interface, changed, invalidated: m.read_texts('s')? })
+    }
+    if Sys.is_signal(m.raw, c"org.freedesktop.DBus.ObjectManager", c"InterfacesRemoved") > 0 {
+        let path = m.text('o')?
+        return .Some(.InterfacesRemoved { path, interfaces: m.read_texts('s')? })
+    }
+    if Sys.is_signal(m.raw, c"org.freedesktop.DBus", c"NameOwnerChanged") > 0 {
+        return .Some(.OwnerChanged { name: m.text('s')? })
+    }
+    .None
+}
+
+/// Reads one array of strings (`element` is `s`) or object paths (`o`).
+priv fn Message.read_texts(m: Message, element: u8) -> Vec<str> needs { Sys } fails { ble.Error } {
+    let items: Vec<str> = []
+    let _ = m.enter('a', if element == 'o' { c"o" } else { c"s" })?
+    while m.word(element)? is .Some(at) { items.push(copy_text(at)?) }
+    m.exit()?
+    items
 }
 
 priv fn Message.failure(m: Message) -> Option<ble.Error> needs { Sys } fails { ble.Error } {
@@ -259,38 +317,46 @@ priv fn Message.read_variant(m: Message) -> Value needs { Sys } fails { ble.Erro
 
 priv fn Message.read_value(m: Message, signature: str) -> Value needs { Sys } fails { ble.Error } {
     let kind = signature.byte(0)
-    if kind == 'a' {
-        let items: Vec<str> = []
-        let element = signature.byte(1)
-        let _ = m.enter('a', if element == 'o' { c"o" } else { c"s" })?
-        while m.word(element)? is .Some(at) { items.push(copy_text(at)?) }
-        m.exit()?
-        return .Texts(items)
-    }
+    if kind == 'a' { return .Texts(m.read_texts(signature.byte(1))?) }
     if kind == 's' || kind == 'o' || kind == 'g' { return .Text(m.text(kind)?) }
     let .Some(word) = m.word(kind)? else { fail .Malformed { detail: "D-Bus property has no value" } }
     if kind == 'b' { .Flag(word != 0) } else { .Number(word) }
 }
 
-/// Fetches every object BlueZ exposes.
-priv fn fetch_objects(bus: Bus, deadline_ns: u64) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    let call = bus.new_call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?
-    let reply = bus.call(move call, deadline_ns)?
-    defer Message.release(move reply)
-    reply.read_objects()?
+/// Asks for every object BlueZ exposes. Await it with `Expect.Objects`.
+priv fn send_fetch_objects(bus: Bus) -> u64 needs { Sys } fails { ble.Error } {
+    bus.send(bus.new_call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?)?
 }
 
-/// Reads a characteristic from the peripheral. `path` must come from [[fetch_objects]].
-priv fn read_characteristic(bus: Bus, path: str, deadline_ns: u64) -> Vec<u8> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    let call = bus.new_read(path)?
-    let reply = bus.call(move call, deadline_ns)?
-    defer Message.release(move reply)
-    reply.read_bytes()?
+/// Asks the peripheral for a characteristic's value. Await it with `Expect.Bytes`.
+priv fn send_read(bus: Bus, path: str) -> u64 needs { Sys } fails { ble.Error } {
+    bus.send(bus.new_read_call(path)?)?
 }
 
-priv fn Bus.new_read(bus: Bus, path: str) -> Message needs { Sys } fails { ble.Error } {
-    let call = bus.new_call(path, GATT_CHARACTERISTIC, "ReadValue")?
+priv fn Bus.new_read_call(bus: Bus, path: str) -> Message needs { Sys } fails { ble.Error } {
+    let call = bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "ReadValue")?
     errdefer Message.release(move call)
     call.append_no_options()?
+    call
+}
+
+/// Asks the bus to deliver signals matching `rule`. Await it with `Expect.Nothing`.
+///
+/// The bus counts rules, so adding one twice needs two removals.
+priv fn send_add_match(bus: Bus, rule: str) -> u64 needs { Sys } fails { ble.Error } {
+    bus.send(bus.new_match_call("AddMatch", rule)?)?
+}
+
+/// Withdraws a rule added with [[send_add_match]]. No reply comes back.
+priv fn send_remove_match(bus: Bus, rule: str) needs { Sys } fails { ble.Error } {
+    let call = bus.new_match_call("RemoveMatch", rule)?
+    defer Message.release(move call)
+    let _ = check(Sys.send_no_reply(bus.raw, call.raw, .None), "sending a D-Bus call")?
+}
+
+priv fn Bus.new_match_call(bus: Bus, member: str, rule: str) -> Message needs { Sys } fails { ble.Error } {
+    let call = bus.new_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member)?
+    errdefer Message.release(move call)
+    provide { std.mem.Arena } { check(Sys.append_text(call.raw, 's', c_text(rule)?), "adding a match rule")? }
     call
 }

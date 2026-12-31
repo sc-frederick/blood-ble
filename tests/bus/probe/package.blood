@@ -1,0 +1,11 @@
+/// Exercises session lifetime for `tests/bus/run.py`.
+Package {
+    name: "bus_probe"
+    src: "."
+    entry: "bus_probe.main"
+    caps: [.Clock, .Env, .Stdio]
+    deps: [
+        Dep { name: "ble", caps: [] }
+        Dep { name: "ble.bluez", caps: [.Clock], allow_ffi: true }
+    ]
+}

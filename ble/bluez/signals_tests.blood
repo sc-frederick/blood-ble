@@ -1,0 +1,47 @@
+namespace ble.bluez
+
+priv const WATCHED: str = "/org/bluez/hci0/dev_C0_00_00_00_00_01"
+
+priv fn changed(path: str, interface: str, name: str, value: bool) -> Signal {
+    .PropertiesChanged { path: path.clone(), interface: interface.clone(), changed: [Property { name: name.clone(), value: .Flag(value) }], invalidated: [] }
+}
+
+test "losing the link or the discovered services ends a session" {
+    assert ends_session(changed(WATCHED, DEVICE, "Connected", false), WATCHED)
+    assert ends_session(changed(WATCHED, DEVICE, "ServicesResolved", false), WATCHED)
+    assert ends_session(changed(WATCHED, BEARER_LE, "Connected", false), WATCHED)
+}
+
+test "unrelated changes keep a session" {
+    assert !ends_session(changed(WATCHED, DEVICE, "Connected", true), WATCHED)
+    assert !ends_session(changed(WATCHED, DEVICE, "Trusted", false), WATCHED)
+    // A dual-mode device can drop Classic while Low Energy stays up.
+    assert !ends_session(changed(WATCHED, BEARER_CLASSIC, "Connected", false), WATCHED)
+    // One address is a prefix of the other path.
+    assert !ends_session(changed("${WATCHED}0", DEVICE, "Connected", false), WATCHED)
+}
+
+test "an invalidated or malformed connection state ends a session" {
+    assert ends_session(.PropertiesChanged { path: WATCHED, interface: DEVICE, changed: [], invalidated: ["Connected"] }, WATCHED)
+    let odd = Property { name: "Connected", value: .Text("yes") }
+    assert ends_session(.PropertiesChanged { path: WATCHED, interface: DEVICE, changed: [odd], invalidated: [] }, WATCHED)
+}
+
+test "removing the device or its attributes ends a session" {
+    assert ends_session(.InterfacesRemoved { path: WATCHED, interfaces: [DEVICE] }, WATCHED)
+    assert ends_session(.InterfacesRemoved { path: "$WATCHED/service0001/char0002", interfaces: [GATT_CHARACTERISTIC] }, WATCHED)
+    assert !ends_session(.InterfacesRemoved { path: "$WATCHED/sep1", interfaces: ["org.bluez.MediaEndpoint1"] }, WATCHED)
+    assert !ends_session(.InterfacesRemoved { path: "${WATCHED}0/service0001", interfaces: [GATT_SERVICE] }, WATCHED)
+}
+
+test "a daemon restart ends every session" {
+    assert ends_session(.OwnerChanged { name: "org.bluez" }, WATCHED)
+    assert !ends_session(.OwnerChanged { name: "org.example" }, WATCHED)
+}
+
+test "only object paths reach a match rule" {
+    assert is_object_path(WATCHED)
+    for bad in ["", "/", "dev", "/a/", "/a//b", "/a'b", "/a,member='x'", "/a b", "/é"] {
+        assert !is_object_path(bad)
+    }
+}

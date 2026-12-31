@@ -4,15 +4,15 @@ namespace ble.bluez
 /// How long calls that BlueZ answers from memory may take.
 priv const LOCAL_CALL_NS: u64 = 5_000_000_000
 
-/// How often to check whether BlueZ has finished discovering a device's services.
-priv const DISCOVERY_POLL_NS: u64 = 100_000_000
-
-priv struct LiveSession { id: ble.SessionId, gatt: Gatt }
+priv struct LiveSession { id: ble.SessionId, device: str, gatt: Gatt }
 
 priv struct State {
     bus: Bus
+    /// Sessions whose connection is still the one they attached to.
     sessions: Vec<LiveSession> = []
     last_session: u64 = 0
+    /// Counts signals handled, so a waiter can tell that something changed.
+    signals: u64 = 0
 }
 
 priv fn state_new(bus: Bus) -> std.sync.Shared<std.sync.Mutex<State>> {
@@ -24,45 +24,151 @@ priv fn deadline_after(timeout: std.time.Duration) -> u64 needs { std.sys.Clock 
     std.sys.Clock.now().saturating_add(ns)
 }
 
-priv fn local_objects(bus: Bus) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    fetch_objects(bus, std.sys.Clock.now().saturating_add(LOCAL_CALL_NS))?
+priv fn State.find(st: State, id: ble.SessionId) -> Option<u64> {
+    for at in 0..st.sessions.len() {
+        if st.sessions[at].id == id { return .Some(at) }
+    }
+    .None
 }
 
-priv fn State.attach(mut st: State, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock } fails { ble.Error } {
-    let deadline = deadline_after(timeout)
+/// Handles at most one message and ends the sessions it affects.
+priv fn State.step(mut st: State, awaiting: u64, expect: Expect) -> Incoming needs { Sys } fails { ble.Error } {
+    let incoming = poll_bus(st.bus, awaiting, expect) catch {
+        e => {
+            // Signals may have been missed, so no session can be trusted.
+            st.sessions.clear()
+            fail e
+        }
+    }
+    if incoming is .Signalled(signal) {
+        st.signals += 1
+        let at: u64 = 0
+        while at < st.sessions.len() {
+            if ends_session(signal, st.sessions[at].device) { st.end(at) } else { at += 1 }
+        }
+    }
+    incoming
+}
+
+/// Handles everything that has already arrived.
+priv fn State.catch_up(mut st: State) needs { Sys } fails { ble.Error } {
     while true {
-        let objects = fetch_objects(st.bus, deadline)?
-        match readiness(objects, device.raw())? {
+        if st.step(0, .Nothing)? is .Idle { return }
+    }
+}
+
+priv fn State.wait(st: State, deadline_ns: u64) needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail .TimedOut }
+    wait_bus(st.bus, deadline_ns - now)?
+}
+
+/// Waits for the reply to `awaiting`. If `holder` ends first, fails without waiting any longer.
+priv fn State.finish(mut st: State, awaiting: u64, expect: Expect, deadline_ns: u64, holder: Option<ble.SessionId>) -> Answer needs { Sys, std.sys.Clock } fails { ble.Error } {
+    while true {
+        match move st.step(awaiting, expect)? {
+            .Answered(answer) => return answer
+            .Refused(error) => fail error
+            .Idle => st.wait(deadline_ns)?
+            .Skipped => {}
+            .Signalled(_) => {
+                if holder is .Some(id) { if st.find(id).is_none() { fail .StaleHandle } }
+            }
+        }
+        if std.sys.Clock.now() >= deadline_ns { fail .TimedOut }
+    }
+    fail .TimedOut
+}
+
+priv fn State.fetch_objects(mut st: State, deadline_ns: u64) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let answer = st.finish(send_fetch_objects(st.bus)?, .Objects, deadline_ns, .None)?
+    match move answer {
+        .Objects(objects) => objects
+        _ => fail .Malformed { detail: "unexpected reply to GetManagedObjects" }
+    }
+}
+
+priv fn State.local_objects(mut st: State) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    st.fetch_objects(std.sys.Clock.now().saturating_add(LOCAL_CALL_NS))?
+}
+
+priv fn State.watch(mut st: State, device: str, deadline_ns: u64) needs { Sys, std.sys.Clock } fails { ble.Error } {
+    for rule in watch_rules(device) {
+        let _ = st.finish(send_add_match(st.bus, rule)?, .Nothing, deadline_ns, .None)?
+    }
+}
+
+/// Withdraws one session's match rules. A failure means the bus connection is gone, and its rules
+/// went with it.
+priv fn State.unwatch(st: State, device: str) needs { Sys } {
+    for rule in watch_rules(device) {
+        if (try send_remove_match(st.bus, rule)).is_err() { return }
+    }
+}
+
+priv fn State.end(mut st: State, at: u64) needs { Sys } {
+    if (try st.sessions.remove(at)) is .Ok(ended) { st.unwatch(ended.device) }
+}
+
+priv fn State.attach(mut st: State, device_id: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let device = device_id.raw().to_owned()
+    if !is_object_path(device) { fail .DeviceNotFound }
+    let deadline = deadline_after(timeout)
+    // Subscribing first means that no change after the snapshot can be missed.
+    let joined = try { st.watch(device, deadline)?; st.join(device, deadline)? }
+    if joined.is_err() { st.unwatch(device) }
+    joined?
+}
+
+priv fn State.join(mut st: State, device: str, deadline_ns: u64) -> ble.SessionId needs { Sys, std.sys.Clock } fails { ble.Error } {
+    while true {
+        let seen = st.signals
+        let objects = st.fetch_objects(deadline_ns)?
+        match readiness(objects, device)? {
             .Missing => fail .DeviceNotFound
             .Disconnected => fail .NotConnected
             .Ready => {
                 let id = ble.SessionId.from_raw(st.last_session + 1)
-                let gatt = parse_gatt(objects, device.raw(), id)?
+                let gatt = parse_gatt(objects, device, id)?
                 st.last_session += 1
-                st.sessions.push(LiveSession { id, gatt: move gatt })
+                st.sessions.push(LiveSession { id, device: device.clone(), gatt: move gatt })
                 return id
             }
             .Discovering => {
-                let now = std.sys.Clock.now()
-                if now >= deadline { fail .TimedOut }
-                std.sys.Clock.sleep(std.time.nanos(std.num.min(DISCOVERY_POLL_NS, deadline - now)))
+                while st.signals == seen {
+                    if st.step(0, .Nothing)? is .Idle { st.wait(deadline_ns)? }
+                }
             }
         }
     }
     fail .TimedOut
 }
 
-priv fn State.session(st: State, id: ble.SessionId) -> u64 fails { ble.Error } {
-    for at in 0..st.sessions.len() {
-        if st.sessions[at].id == id { return at }
-    }
-    fail .StaleHandle
+priv fn State.services(mut st: State, session: ble.SessionId) -> Vec<ble.Service> needs { Sys } fails { ble.Error } {
+    st.catch_up()?
+    let .Some(at) = st.find(session) else { fail .StaleHandle }
+    st.sessions[at].gatt.services.clone()
 }
 
-priv fn State.read(st: State, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    let at = st.session(id.session())?
+priv fn State.read(mut st: State, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let deadline = deadline_after(timeout)
+    st.catch_up()?
+    let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
     let .Some(path) = st.sessions[at].gatt.paths.get_view(id.index()) else { fail .StaleHandle }
-    read_characteristic(st.bus, path, deadline_after(timeout))?
+    let cookie = send_read(st.bus, path)?
+    let answer = st.finish(cookie, .Bytes, deadline, .Some(id.session()))?
+    match move answer {
+        .Bytes(value) => value
+        _ => fail .Malformed { detail: "unexpected reply to ReadValue" }
+    }
+}
+
+priv fn State.is_attached(mut st: State, session: ble.SessionId) -> bool needs { Sys } {
+    (try st.catch_up()).is_ok() && st.find(session).is_some()
+}
+
+priv fn State.detach(mut st: State, session: ble.SessionId) needs { Sys } {
+    if st.find(session) is .Some(at) { st.end(at) }
 }
 
 /// Connects to BlueZ over the system bus.
@@ -78,22 +184,25 @@ pub layer Client: ble.Central needs { Sys, std.sys.Clock } fails { ble.Error } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = state_new(bus)
 
     fn adapters() -> Vec<ble.Adapter> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => parse_adapters(local_objects(st.bus)?)? }
+        std.sync.Shared.with_mutex(state) { mut st => parse_adapters(st.local_objects()?)? }
     }
     fn devices() -> Vec<ble.Device> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => parse_devices(local_objects(st.bus)?)? }
+        std.sync.Shared.with_mutex(state) { mut st => parse_devices(st.local_objects()?)? }
     }
     fn attach(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
         std.sync.Shared.with_mutex(state) { mut st => st.attach(device, timeout)? }
     }
     fn services(session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => st.sessions[st.session(session)?].gatt.services.clone() }
+        std.sync.Shared.with_mutex(state) { mut st => st.services(session)? }
     }
     fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
         std.sync.Shared.with_mutex(state) { mut st => st.read(characteristic, timeout)? }
     }
+    fn is_attached(session: ble.SessionId) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st => st.is_attached(session) }
+    }
     fn detach(session: ble.SessionId) {
-        std.sync.Shared.with_mutex(state) { mut st => st.sessions.retain { s => s.id != session } }
+        std.sync.Shared.with_mutex(state) { mut st => st.detach(session) }
     }
 }
 
