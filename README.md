@@ -1,17 +1,46 @@
 # blood-ble
 
-A Bluetooth Low Energy central library for [Blood](https://blood-lang.org/). Linux with BlueZ is the first target.
+A Bluetooth Low Energy central library for [Blood](https://blood-lang.org/). It runs on Linux with BlueZ.
 
-This repository currently contains the [design and acceptance criteria](DESIGN.md). The first milestone is a read-only example that gets the battery level of a paired peripheral and leaves its existing connection intact.
+This is an early version. It can list adapters and devices, join an existing connection, list GATT services and read characteristics. It cannot scan, connect, write or receive notifications yet. See the [roadmap](docs/roadmap.md). Blood itself is pre-alpha, so expect breaking changes.
 
-## Planned packages
+```blood
+fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central } fails { ble.Error } {
+    let session = ble.attach(device, std.time.seconds(10))?
+    defer session.close()
+    let found = ble.find_characteristics(session.services()?, ble.uuid16(0x180f), ble.uuid16(0x2a19))
+    if found.is_empty() { return .None }
+    session.read(found[0].id, std.time.seconds(10))?.get_cloned(0)
+}
+```
 
-- `ble` exposes discovery, connection management and GATT operations.
-- `ble.bluez` implements those operations over the Linux system bus.
-- `ble.testing` simulates peripherals and connection failures without physical hardware.
+Closing a session leaves the device connected. The library never pairs, connects or disconnects a device.
 
-Keep device-specific protocols in downstream applications. Use synthetic fixtures in this repository and keep local device captures private.
+## Packages
+
+| Package | Purpose |
+| --- | --- |
+| [`ble`](ble/) | The API, types and errors. Pure Blood. |
+| [`ble.bluez`](ble/bluez/) | The Linux backend. Calls BlueZ through libsystemd's sd-bus. |
+| [`ble.testing`](ble/testing/) | Simulated peripherals for tests without hardware. |
+
+Your code asks for `needs { ble.Central }`. The program's `main` picks the backend with `provide { ble.bluez.Live }`, and a test uses `provide { ble.testing.Sim(peripherals) }`.
+
+## Try the battery example
+
+You need Linux on x86-64 or arm64, BlueZ, libsystemd, Clang 16 or newer and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Only x86-64 has been tested. Connect a peripheral that has the standard Battery Service, then run:
+
+```sh
+blood run --dev battery.main                       # the only connected device with a battery
+blood run --dev battery.main -- C0:00:00:00:00:01  # a device by address or name
+```
+
+`--dev` avoids an optimizer bug in Clang 23.1.0 to 23.1.6. See [upstream limitations](docs/upstream.md) before making a release build.
+
+## Develop
+
+`tools/check.sh` runs every check that needs no Bluetooth hardware. [AGENTS.md](AGENTS.md) has the repository rules, [DESIGN.md](DESIGN.md) explains the architecture, and [hardware testing](docs/hardware-testing.md) covers real devices.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `ble.bluez` links dynamically to the system's libsystemd, which is LGPL-2.1-or-later. This repository contains no third-party code.

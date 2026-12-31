@@ -8,9 +8,21 @@
 | `ble.bluez` | Linux implementation using the system D-Bus and BlueZ. Keep native handles and all foreign calls here. |
 | `ble.testing` | Deterministic fake peripheral, virtual clock and scripted connection failures. Runs without Bluetooth hardware. |
 
-**First implementation choice.** Bind the fixed-signature parts of libsystemd's [sd-bus API](https://www.freedesktop.org/software/systemd/man/latest/sd-bus.html) through [Blood's C interface](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/ffi.md). Test event delivery and cancellation early. If a callback or ABI limitation requires C, keep the shim private to the Linux package. An application should never need to parse D-Bus messages or invoke a shell command.
+**Backends are layers.** `ble.Central` is a Blood `service`. `ble.bluez.Live` and `ble.testing.Sim` are layers that implement it. A library or application function declares `needs { ble.Central }`, and the program's entry chooses the backend. A new platform adds a package without changing `ble` or its users.
+
+**Sessions are linear.** `ble.attach` returns a `linear` `Session`, so the compiler refuses code that can forget to close it. Characteristic ids carry their session's number, which is never reused, so an id from a closed session fails with `StaleHandle`.
+
+**sd-bus without callbacks or a C shim.** `ble.bluez` binds the fixed-signature parts of libsystemd's [sd-bus API](https://www.freedesktop.org/software/systemd/man/latest/sd-bus.html) through [Blood's C interface](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/ffi.md). `sd_bus_process` returns each message that has no registered handler, including replies. The backend sends a call, pulls messages and matches the reply by its cookie. C never calls into Blood, every call has a deadline, and signals can later arrive through the same loop. Calls ask D-Bus not to start the Bluetooth daemon.
+
+**A narrow foreign boundary.** Only `ble/bluez/sd_bus.blood` calls C. It gives the rest of the package four functions that take and return ordinary Blood values. Turning BlueZ's objects into `ble` values is pure code.
+
+**Transport detection.** BlueZ's `Device1.Connected` covers Low Energy and Classic together. When BlueZ exposes its per-transport `Bearer` interfaces, the backend uses them. Without them, a random address proves Low Energy and anything else is reported as `Link.Unspecified`.
+
+[Upstream limitations](docs/upstream.md) lists the compiler problems this design works around.
 
 ## Public behavior
+
+This section describes the first release. The [roadmap](docs/roadmap.md) says which parts exist.
 
 1. List available adapters and known devices. Support an optional time-limited LE scan with service filters. Recheck matches locally because BlueZ can combine filters from multiple clients.
 2. Attach to an existing connection or request one. Wait for service discovery to finish before giving the caller a usable session. Return an actionable error if pairing or permission is required. Leave pairing to the OS initially.
@@ -24,6 +36,8 @@ Reference contracts come from [BlueZ GATT](https://bluez.readthedocs.io/en/lates
 ## First milestone
 
 The example app should work with any paired peripheral exposing the standard Battery Service. Select a device, wait for service resolution, find service `180F`, read characteristic `2A19`, validate the percentage and exit without disturbing the existing connection. A successful battery read proves the basic binding, but leaves asynchronous traffic untested.
+
+This milestone is done. See the [hardware results](docs/hardware-testing.md#results).
 
 Next, verify asynchronous behavior and portability.
 
