@@ -45,3 +45,16 @@ test "only object paths reach a match rule" {
         assert !is_object_path(bad)
     }
 }
+
+test "anything that could end a session also outdates a snapshot" {
+    for signal in [
+        changed(WATCHED, DEVICE, "Connected", false),
+        Signal.InterfacesRemoved { path: "$WATCHED/service0001", interfaces: [GATT_SERVICE] },
+        Signal.OwnerChanged { name: "org.bluez" },
+        Signal.Unreadable,
+    ] {
+        assert ends_session(signal, WATCHED)
+        assert concerns(signal, WATCHED)
+    }
+    assert !concerns(changed("${WATCHED}0", DEVICE, "Connected", false), WATCHED)
+}

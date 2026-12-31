@@ -8,4 +8,5 @@ Checked against Blood 0.0.28. Recheck this list when the pinned version changes.
 | `std.ffi.CStr` has the wrong size as a pointee or struct field ([#9960](https://github.com/anomalyco/blood/issues/9960), [#3068](https://github.com/anomalyco/blood/issues/3068)). | `sd_bus.blood` receives `const char *` results as `u64` and copies the text with `strnlen` and `memcpy`. `CStr` is used only for arguments. |
 | Moving a `linear` handle into an `extern service` call is refused ([#7017](https://github.com/anomalyco/blood/issues/7017)). | `Message` is `linear` and wraps a `Copy` raw handle. Only `Message.release` unwraps it. |
 | A layer in a library cannot provide its own `extern service`. | `ble.bluez.Live` groups the foreign service `Sys` with the `Client` layer, so programs still provide one name. |
+| `std.sys.Poll` needs a capability such as `.Net`, even to wait on a local socket. | `ble.bluez` and its dependents declare `.Net`. |
 | There is no `pkg-config` lookup ([#13068](https://github.com/anomalyco/blood/issues/13068)). | The manifest links `systemd` by name, so the library must be on the linker's default path. |

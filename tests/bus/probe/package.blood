@@ -1,11 +1,11 @@
-/// Exercises session lifetime for `tests/bus/run.py`.
+/// Exercises session lifetime, cancellation and concurrent calls for `tests/bus/run.py`.
 Package {
     name: "bus_probe"
     src: "."
     entry: "bus_probe.main"
-    caps: [.Clock, .Env, .Stdio]
+    caps: [.Clock, .Env, .Net, .Scheduler, .Stdio]
     deps: [
         Dep { name: "ble", caps: [] }
-        Dep { name: "ble.bluez", caps: [.Clock], allow_ffi: true }
+        Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
     ]
 }

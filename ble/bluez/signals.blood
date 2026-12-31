@@ -10,6 +10,8 @@ priv enum Signal {
     InterfacesRemoved { path: str, interfaces: Vec<str> }
     /// A bus name gained, lost or changed its owner.
     OwnerChanged { name: str }
+    /// A watched signal whose contents could not be decoded.
+    Unreadable
 }
 
 /// The match rules a session on `device` needs. `device` must satisfy [[is_object_path]].
@@ -58,5 +60,16 @@ priv fn ends_session(signal: Signal, device: str) -> bool {
             path.starts_with("$device/") && (interfaces.contains(GATT_SERVICE) || interfaces.contains(GATT_CHARACTERISTIC))
         }
         .OwnerChanged { name } => name == BLUEZ
+        .Unreadable => true
+    }
+}
+
+/// Reports whether `signal` could make a snapshot of `device` out of date.
+priv fn concerns(signal: Signal, device: str) -> bool {
+    match signal {
+        .PropertiesChanged { path, .. } => path == device
+        .InterfacesRemoved { path, .. } => path == device || path.starts_with("$device/")
+        .OwnerChanged { name } => name == BLUEZ
+        .Unreadable => true
     }
 }

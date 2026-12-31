@@ -4,24 +4,64 @@ namespace ble.bluez
 /// How long calls that BlueZ answers from memory may take.
 priv const LOCAL_CALL_NS: u64 = 5_000_000_000
 
-priv struct LiveSession { id: ble.SessionId, device: str, gatt: Gatt }
+/// Marks events from a call's own waker and from the bus.
+priv const WAKE_TOKEN: u64 = 1
+priv const BUS_TOKEN: u64 = 2
 
+priv struct LiveSession {
+    id: ble.SessionId
+    device: str
+    gatt: Gatt
+    /// The match rules this session added, which it must withdraw.
+    rules: Vec<str>
+}
+
+/// What a blocked call waits for.
+priv enum Awaiting {
+    Reply(Awaited)
+    /// Any signal about `device`.
+    Change { device: str }
+}
+
+/// One blocked call.
+priv struct Waiter {
+    ticket: u64
+    awaiting: Awaiting
+    /// The session that must stay alive for the answer to count.
+    holder: Option<ble.SessionId>
+    waker: std.sys.Waker
+    outcome: Option<Result<Answer, ble.Error>> = .None
+}
+
+/// Everything behind the lock. No function on this type blocks.
+///
+/// Whoever holds the lock handles every pending message, for all callers. The lock is never
+/// released with messages pending inside sd-bus, because polling its descriptor would not show them.
 priv struct State {
     bus: Bus
     /// Sessions whose connection is still the one they attached to.
     sessions: Vec<LiveSession> = []
     last_session: u64 = 0
-    /// Counts signals handled, so a waiter can tell that something changed.
-    signals: u64 = 0
+    waiters: Vec<Waiter>
+    last_ticket: u64 = 0
+    /// Calls that finished and must be woken once the lock is released.
+    to_wake: Vec<std.sys.Waker>
 }
 
 priv fn state_new(bus: Bus) -> std.sync.Shared<std.sync.Mutex<State>> {
-    std.sync.Shared.new_mutex<State>(State { bus })
+    std.sync.Shared.new_mutex<State>(State { bus, waiters: Vec.new_linear<Waiter>(), to_wake: Vec.new_linear<std.sys.Waker>() })
 }
 
-priv fn deadline_after(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
-    let ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 }
-    std.sys.Clock.now().saturating_add(ns)
+/// Frees the state once no operation is running, as at the end of the layer's scope.
+priv fn state_release(move state: std.sync.Shared<std.sync.Mutex<State>>) {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let State { waiters, to_wake, .. } = move st
+        Vec.drain_with(move waiters) { move w =>
+            let Waiter { waker, .. } = move w
+            waker.release()
+        }
+        Vec.drain_with(move to_wake) { move w => w.release() }
+    }
 }
 
 priv fn State.find(st: State, id: ble.SessionId) -> Option<u64> {
@@ -31,144 +71,311 @@ priv fn State.find(st: State, id: ble.SessionId) -> Option<u64> {
     .None
 }
 
-/// Handles at most one message and ends the sessions it affects.
-priv fn State.step(mut st: State, awaiting: u64, expect: Expect) -> Incoming needs { Sys } fails { ble.Error } {
-    let incoming = poll_bus(st.bus, awaiting, expect) catch {
+/// Handles everything that has arrived and records the outcome of each finished call.
+///
+/// Returns what to poll for next, or `.None` if the bus connection is unusable. In that case every
+/// waiting call has failed and every session has ended, because signals may have been missed.
+priv fn State.pump(mut st: State) -> Option<BusInterest> needs { Sys } {
+    let awaited: Vec<Awaited> = []
+    for w in st.waiters {
+        if w.awaiting is .Reply(a) { awaited.push(a) }
+    }
+    while true {
+        match move try poll_bus(st.bus, awaited) {
+            .Ok(.Idle) => break
+            .Ok(.Skipped) => {}
+            .Ok(.Replied { cookie, outcome }) => st.settle_reply(cookie, move outcome)
+            .Ok(.Signalled(signal)) => st.apply(signal)
+            .Err(error) => { st.fail_all(error); return .None }
+        }
+    }
+    match try bus_interest(st.bus) {
+        .Ok(interest) => .Some(interest)
+        .Err(error) => { st.fail_all(error); .None }
+    }
+}
+
+priv fn State.settle(mut st: State, at: u64, move outcome: Result<Answer, ble.Error>) {
+    if st.waiters[at].outcome.is_some() { return }
+    st.waiters[at].outcome = .Some(move outcome)
+    st.to_wake.push_linear(st.waiters[at].waker.share())
+}
+
+priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answer, ble.Error>) {
+    for at in 0..st.waiters.len() {
+        if st.waiters[at].awaiting is .Reply(a) {
+            if a.cookie == cookie { st.settle(at, move outcome); return }
+        }
+    }
+}
+
+priv fn State.fail_all(mut st: State, error: ble.Error) {
+    st.sessions.clear()
+    for at in 0..st.waiters.len() { st.settle(at, .Err(error.clone())) }
+}
+
+priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
+    for at in 0..st.waiters.len() {
+        let changed = match st.waiters[at].awaiting {
+            .Change { device } => concerns(signal, device)
+            .Reply(_) => false
+        }
+        if changed { st.settle(at, .Ok(.Done)) }
+    }
+    let at: u64 = 0
+    while at < st.sessions.len() {
+        if ends_session(signal, st.sessions[at].device) { st.end(at) } else { at += 1 }
+    }
+}
+
+/// Ends the session at `at` and fails the calls that depend on it.
+priv fn State.end(mut st: State, at: u64) needs { Sys } {
+    let id = st.sessions[at].id
+    for w in 0..st.waiters.len() {
+        if st.waiters[w].holder == Option.Some(id) { st.settle(w, .Err(.StaleHandle)) }
+    }
+    if (try st.sessions.remove(at)) is .Ok(ended) { st.unwatch(ended.rules) }
+}
+
+/// Withdraws match rules. A failure means the bus connection is gone, and its rules went with it.
+priv fn State.unwatch(st: State, rules: Vec<str>) needs { Sys } {
+    for rule in rules {
+        if (try send_remove_match(st.bus, rule)).is_err() { return }
+    }
+}
+
+/// Registers a blocked call. Remove it with [[State.take]] or [[State.forget]].
+priv fn State.enlist(mut st: State, move awaiting: Awaiting, holder: Option<ble.SessionId>, waker: std.sys.Waker) -> u64 {
+    st.last_ticket += 1
+    st.waiters.push_linear(Waiter { ticket: st.last_ticket, awaiting: move awaiting, holder, waker: waker.share() })
+    st.last_ticket
+}
+
+priv fn State.start(mut st: State, request: Request, holder: Option<ble.SessionId>, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let awaited = send_request(st.bus, request)?
+    st.enlist(.Reply(awaited), holder, waker)
+}
+
+/// Removes a call if it has finished, and returns its outcome.
+priv fn State.take(mut st: State, ticket: u64) -> Option<Result<Answer, ble.Error>> {
+    for at in 0..st.waiters.len() {
+        if st.waiters[at].ticket == ticket && st.waiters[at].outcome.is_some() { return st.remove(at) }
+    }
+    .None
+}
+
+/// Removes a call whether or not it has finished. Its reply will be ignored.
+priv fn State.forget(mut st: State, ticket: u64) {
+    for at in 0..st.waiters.len() {
+        if st.waiters[at].ticket == ticket { let _ = st.remove(at); return }
+    }
+}
+
+priv fn State.remove(mut st: State, at: u64) -> Option<Result<Answer, ble.Error>> {
+    match move try st.waiters.swap_remove(at) {
+        .Ok(waiter) => {
+            let Waiter { waker, outcome, .. } = move waiter
+            waker.release()
+            outcome
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Starts a read, if its session is still alive.
+priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let _ = st.pump()
+    let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
+    let .Some(path) = st.sessions[at].gatt.paths.get_cloned(id.index()) else { fail .StaleHandle }
+    st.start(.Read { path }, .Some(id.session()), waker)?
+}
+
+priv fn State.services(mut st: State, session: ble.SessionId) -> Vec<ble.Service> needs { Sys } fails { ble.Error } {
+    let _ = st.pump()
+    let .Some(at) = st.find(session) else { fail .StaleHandle }
+    st.sessions[at].gatt.services.clone()
+}
+
+priv fn State.is_attached(mut st: State, session: ble.SessionId) -> bool needs { Sys } {
+    let _ = st.pump()
+    st.find(session).is_some()
+}
+
+priv fn State.detach(mut st: State, session: ble.SessionId) needs { Sys } {
+    if st.find(session) is .Some(at) { st.end(at) }
+}
+
+/// Records a session for `objects`, unless `change` has seen a signal since before they were
+/// fetched. Another caller may have handled that signal already, so it would otherwise be lost.
+priv fn State.commit(mut st: State, change: u64, objects: Vec<Object>, device: str, rules: Vec<str>) -> Option<ble.SessionId> fails { ble.Error } {
+    if st.take(change).is_some() { return .None }
+    st.forget(change)
+    let id = ble.SessionId.from_raw(st.last_session + 1)
+    let gatt = parse_gatt(objects, device, id)?
+    st.last_session += 1
+    st.sessions.push(LiveSession { id, device: device.clone(), gatt: move gatt, rules: rules.clone() })
+    .Some(id)
+}
+
+/// Wakes the calls that finished while the caller held the lock. Run it after releasing the lock.
+priv fn wake_finished(state: std.sync.Shared<std.sync.Mutex<State>>) {
+    let wakers = std.sync.Shared.with_mutex(state) { mut st => std.mem.replace(mut st.to_wake, Vec.new_linear<std.sys.Waker>()) }
+    Vec.drain_with(move wakers) { move w =>
+        w.wake()
+        w.release()
+    }
+}
+
+/// One operation's private poller. It watches the bus and the operation's waker, and a cancelled
+/// task scope ends its wait.
+priv struct Caller {
+    poller: std.sys.Poller
+    waker: std.sys.Waker
+    events: Vec<std.sys.PollEvent> = []
+    watching: Option<BusInterest> = .None
+    deadline_ns: u64
+}
+
+priv fn poll_failed(error: std.sys.IoError) -> ble.Error {
+    .Backend { code: "poll", detail: "$error" }
+}
+
+priv fn Caller.open(timeout: std.time.Duration) -> Caller needs { std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 }
+    let deadline_ns = std.sys.Clock.now().saturating_add(ns)
+    let poller = std.sys.Poll.open() catch { e => fail poll_failed(e) }
+    let waker = poller.waker(std.sys.Token { raw: WAKE_TOKEN }) catch {
         e => {
-            // Signals may have been missed, so no session can be trusted.
-            st.sessions.clear()
-            fail e
+            let _ = try std.sys.Poll.close(mut poller)
+            fail poll_failed(e)
         }
     }
-    if incoming is .Signalled(signal) {
-        st.signals += 1
-        let at: u64 = 0
-        while at < st.sessions.len() {
-            if ends_session(signal, st.sessions[at].device) { st.end(at) } else { at += 1 }
-        }
-    }
-    incoming
+    Caller { poller: move poller, waker: move waker, deadline_ns }
 }
 
-/// Handles everything that has already arrived.
-priv fn State.catch_up(mut st: State) needs { Sys } fails { ble.Error } {
-    while true {
-        if st.step(0, .Nothing)? is .Idle { return }
-    }
+priv fn Caller.close(move c: Caller) needs { std.sys.Poll } {
+    let Caller { poller, waker, .. } = move c
+    waker.release()
+    let _ = try std.sys.Poll.close(mut poller)
 }
 
-priv fn State.wait(st: State, deadline_ns: u64) needs { Sys, std.sys.Clock } fails { ble.Error } {
+/// Sleeps until the bus is ready, this call is woken, its scope is cancelled or its deadline passes.
+priv fn Caller.sleep(mut c: Caller, interest: BusInterest) needs { std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
     let now = std.sys.Clock.now()
-    if now >= deadline_ns { fail .TimedOut }
-    wait_bus(st.bus, deadline_ns - now)?
+    if now >= c.deadline_ns { fail .TimedOut }
+    if c.watching != Option.Some(interest) {
+        let wanted = std.sys.Interest.empty()
+        if interest.read { wanted = wanted.with(.Readable) }
+        if interest.write { wanted = wanted.with(.Writable) }
+        let bus = std.sys.Token { raw: BUS_TOKEN }
+        try {
+            if c.watching.is_none() {
+                std.sys.Poll.register(mut c.poller, interest.fd, bus, wanted)?
+            } else {
+                std.sys.Poll.modify(mut c.poller, interest.fd, bus, wanted)?
+            }
+        } catch { e => fail poll_failed(e) }
+        c.watching = .Some(interest)
+    }
+    let _ = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(c.deadline_ns - now)) catch { e => fail poll_failed(e) }
 }
 
-/// Waits for the reply to `awaiting`. If `holder` ends first, fails without waiting any longer.
-priv fn State.finish(mut st: State, awaiting: u64, expect: Expect, deadline_ns: u64, holder: Option<ble.SessionId>) -> Answer needs { Sys, std.sys.Clock } fails { ble.Error } {
+/// Blocks without the lock until call `ticket` finishes. On failure the call is withdrawn.
+priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, ticket: u64) -> Answer needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     while true {
-        match move st.step(awaiting, expect)? {
-            .Answered(answer) => return answer
-            .Refused(error) => fail error
-            .Idle => st.wait(deadline_ns)?
-            .Skipped => {}
-            .Signalled(_) => {
-                if holder is .Some(id) { if st.find(id).is_none() { fail .StaleHandle } }
-            }
+        let (outcome, interest) = std.sync.Shared.with_mutex(state) { mut st =>
+            let interest = st.pump()
+            (st.take(ticket), interest)
         }
-        if std.sys.Clock.now() >= deadline_ns { fail .TimedOut }
+        wake_finished(state)
+        if move outcome is .Some(result) { return result? }
+        // A finished call wins over a deadline or cancellation that came at the same time.
+        let stopped: Option<ble.Error> = if interest is .Some(ready) {
+            try { caller.sleep(ready)?; .None } catch { e => .Some(e) }
+        } else {
+            .Some(.Unavailable { detail: "the system bus connection closed" })
+        }
+        if stopped is .Some(error) {
+            std.sync.Shared.with_mutex(state) { mut st => st.forget(ticket) }
+            fail error.clone()
+        }
     }
     fail .TimedOut
 }
 
-priv fn State.fetch_objects(mut st: State, deadline_ns: u64) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    let answer = st.finish(send_fetch_objects(st.bus)?, .Objects, deadline_ns, .None)?
-    match move answer {
+priv fn request(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, request: Request) -> Answer needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start(request, .None, caller.waker)? }
+    wait_for(state, mut caller, ticket)?
+}
+
+priv fn fetch_objects(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller) -> Vec<Object> needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    match move request(state, mut caller, .FetchObjects)? {
         .Objects(objects) => objects
         _ => fail .Malformed { detail: "unexpected reply to GetManagedObjects" }
     }
 }
 
-priv fn State.local_objects(mut st: State) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    st.fetch_objects(std.sys.Clock.now().saturating_add(LOCAL_CALL_NS))?
+priv fn local_objects(state: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<Object> needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = Caller.open(std.time.nanos(LOCAL_CALL_NS))?
+    defer Caller.close(move caller)
+    fetch_objects(state, mut caller)?
 }
 
-priv fn State.watch(mut st: State, device: str, deadline_ns: u64) needs { Sys, std.sys.Clock } fails { ble.Error } {
+/// Subscribes to `device`. `rules` receives every rule the bus may now hold, even on failure.
+priv fn watch(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, mut rules: Vec<str>) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     for rule in watch_rules(device) {
-        let _ = st.finish(send_add_match(st.bus, rule)?, .Nothing, deadline_ns, .None)?
+        let result = try request(state, mut caller, .AddMatch { rule: rule.clone() })
+        // Withdrawing a refused rule could remove another session's copy. A call that was
+        // abandoned has still been sent, so its rule counts as added.
+        if result is .Ok(_) | .Err(.TimedOut) | .Err(.Cancelled) { rules.push(rule.clone()) }
+        let _ = result?
     }
 }
 
-/// Withdraws one session's match rules. A failure means the bus connection is gone, and its rules
-/// went with it.
-priv fn State.unwatch(st: State, device: str) needs { Sys } {
-    for rule in watch_rules(device) {
-        if (try send_remove_match(st.bus, rule)).is_err() { return }
-    }
-}
-
-priv fn State.end(mut st: State, at: u64) needs { Sys } {
-    if (try st.sessions.remove(at)) is .Ok(ended) { st.unwatch(ended.device) }
-}
-
-priv fn State.attach(mut st: State, device_id: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock } fails { ble.Error } {
+priv fn attach(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let device = device_id.raw().to_owned()
     if !is_object_path(device) { fail .DeviceNotFound }
-    let deadline = deadline_after(timeout)
+    let caller = Caller.open(timeout)?
+    defer Caller.close(move caller)
+    let rules: Vec<str> = []
     // Subscribing first means that no change after the snapshot can be missed.
-    let joined = try { st.watch(device, deadline)?; st.join(device, deadline)? }
-    if joined.is_err() { st.unwatch(device) }
+    let joined = try { watch(state, mut caller, device, mut rules)?; join(state, mut caller, device, rules)? }
+    if joined.is_err() { std.sync.Shared.with_mutex(state) { mut st => st.unwatch(rules) } }
     joined?
 }
 
-priv fn State.join(mut st: State, device: str, deadline_ns: u64) -> ble.SessionId needs { Sys, std.sys.Clock } fails { ble.Error } {
+priv fn join(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, rules: Vec<str>) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     while true {
-        let seen = st.signals
-        let objects = st.fetch_objects(deadline_ns)?
+        let change = std.sync.Shared.with_mutex(state) { mut st => st.enlist(.Change { device: device.clone() }, .None, caller.waker) }
+        errdefer forget(state, change)
+        let objects = fetch_objects(state, mut caller)?
         match readiness(objects, device)? {
             .Missing => fail .DeviceNotFound
             .Disconnected => fail .NotConnected
             .Ready => {
-                let id = ble.SessionId.from_raw(st.last_session + 1)
-                let gatt = parse_gatt(objects, device, id)?
-                st.last_session += 1
-                st.sessions.push(LiveSession { id, device: device.clone(), gatt: move gatt })
-                return id
+                if (std.sync.Shared.with_mutex(state) { mut st => st.commit(change, objects, device, rules)? }) is .Some(id) { return id }
             }
-            .Discovering => {
-                while st.signals == seen {
-                    if st.step(0, .Nothing)? is .Idle { st.wait(deadline_ns)? }
-                }
-            }
+            .Discovering => { let _ = wait_for(state, mut caller, change)? }
         }
     }
     fail .TimedOut
 }
 
-priv fn State.services(mut st: State, session: ble.SessionId) -> Vec<ble.Service> needs { Sys } fails { ble.Error } {
-    st.catch_up()?
-    let .Some(at) = st.find(session) else { fail .StaleHandle }
-    st.sessions[at].gatt.services.clone()
+priv fn forget(state: std.sync.Shared<std.sync.Mutex<State>>, ticket: u64) {
+    std.sync.Shared.with_mutex(state) { mut st => st.forget(ticket) }
 }
 
-priv fn State.read(mut st: State, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Sys, std.sys.Clock } fails { ble.Error } {
-    let deadline = deadline_after(timeout)
-    st.catch_up()?
-    let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
-    let .Some(path) = st.sessions[at].gatt.paths.get_view(id.index()) else { fail .StaleHandle }
-    let cookie = send_read(st.bus, path)?
-    let answer = st.finish(cookie, .Bytes, deadline, .Some(id.session()))?
-    match move answer {
+priv fn read(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = Caller.open(timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_read(id, caller.waker)? }
+    match move wait_for(state, mut caller, ticket)? {
         .Bytes(value) => value
         _ => fail .Malformed { detail: "unexpected reply to ReadValue" }
     }
-}
-
-priv fn State.is_attached(mut st: State, session: ble.SessionId) -> bool needs { Sys } {
-    (try st.catch_up()).is_ok() && st.find(session).is_some()
-}
-
-priv fn State.detach(mut st: State, session: ble.SessionId) needs { Sys } {
-    if st.find(session) is .Some(at) { st.end(at) }
 }
 
 /// Connects to BlueZ over the system bus.
@@ -176,32 +383,33 @@ priv fn State.detach(mut st: State, session: ble.SessionId) needs { Sys } {
 /// Fails with `Error.Unavailable` if there is no system bus. A missing or stopped Bluetooth daemon
 /// is reported by the first operation, and is never started.
 ///
-/// Operations hold one lock, so concurrent callers take turns. Ending the scope closes only this
-/// layer's bus connection. Devices stay connected.
-pub layer Client: ble.Central needs { Sys, std.sys.Clock } fails { ble.Error } {
+/// Tasks can share this layer. Calls that wait do not hold up other calls, and cancelling a task
+/// scope ends its calls with `Error.Cancelled`. Ending the layer's scope closes only its bus
+/// connection. Devices stay connected.
+pub layer Client: ble.Central needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let bus: Bus = open_bus()?
     defer close_bus(bus)
     let state: std.sync.Shared<std.sync.Mutex<State>> = state_new(bus)
+    defer state_release(move state)
 
-    fn adapters() -> Vec<ble.Adapter> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => parse_adapters(st.local_objects()?)? }
-    }
-    fn devices() -> Vec<ble.Device> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => parse_devices(st.local_objects()?)? }
-    }
+    fn adapters() -> Vec<ble.Adapter> fails { ble.Error } { parse_adapters(local_objects(state)?)? }
+    fn devices() -> Vec<ble.Device> fails { ble.Error } { parse_devices(local_objects(state)?)? }
     fn attach(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => st.attach(device, timeout)? }
-    }
-    fn services(session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => st.services(session)? }
+        ble.bluez.attach(state, device, timeout)?
     }
     fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
-        std.sync.Shared.with_mutex(state) { mut st => st.read(characteristic, timeout)? }
+        ble.bluez.read(state, characteristic, timeout)?
+    }
+    fn services(session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
+        defer wake_finished(state)
+        std.sync.Shared.with_mutex(state) { mut st => st.services(session)? }
     }
     fn is_attached(session: ble.SessionId) -> bool {
+        defer wake_finished(state)
         std.sync.Shared.with_mutex(state) { mut st => st.is_attached(session) }
     }
     fn detach(session: ble.SessionId) {
+        defer wake_finished(state)
         std.sync.Shared.with_mutex(state) { mut st => st.detach(session) }
     }
 }

@@ -1,11 +1,12 @@
 /// Linux backend for `ble` over BlueZ and the system D-Bus (`namespace ble.bluez`).
 ///
 /// Links the system's libsystemd (LGPL-2.1-or-later) dynamically. All foreign calls are private to
-/// `sd_bus.blood`. Dependents need `allow_ffi: true`.
+/// `sd_bus.blood`. Dependents need `allow_ffi: true`. `.Net` covers polling the bus socket. This
+/// package makes no network connections.
 Package {
     name: "ble.bluez"
     src: "."
-    caps: [.Clock]
+    caps: [.Clock, .Net]
     deps: [Dep { name: "ble", caps: [] }]
     test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
     ffi: Ffi {
@@ -14,7 +15,8 @@ Package {
             "sd_bus_flush_close_unref",
             "sd_bus_send",
             "sd_bus_process",
-            "sd_bus_wait",
+            "sd_bus_get_fd",
+            "sd_bus_get_events",
             "sd_bus_message_new_method_call",
             "sd_bus_message_set_auto_start",
             "sd_bus_message_unref",

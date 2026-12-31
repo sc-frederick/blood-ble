@@ -16,6 +16,10 @@
 
 **Link loss ends sessions.** BlueZ can reuse every object path after a reconnect, so a path alone cannot tell two connections apart. `attach` subscribes to the device's signals before it takes a snapshot, so no later change is missed. D-Bus keeps each sender's messages in order, and the backend handles them in order. A drop that happens before a read is answered is therefore seen before the answer, and the read fails with `StaleHandle`. `ble/bluez/session_model_tests.blood` checks every interleaving of this protocol for up to three connections, and `ble/bluez/signals.blood` holds the rules for which signals end a session.
 
+**Concurrent calls share one connection.** A lock protects the bus connection and the table of waiting calls, and no call holds it while blocked. Each waiting call polls the bus socket and its own wake signal. The first to wake drains every message in order, records results for all waiting calls and wakes those that finished. Cancelling a task's scope ends its poll, and a reply that arrives later is ignored.
+
+`attach` takes its snapshot without holding the lock, so another call may handle a disconnect in the meantime. `attach` therefore registers its interest in the device first and starts over if any relevant signal arrived before the session is recorded. The model covers this race too.
+
 **A narrow foreign boundary.** Only `ble/bluez/sd_bus.blood` calls C. It exchanges ordinary Blood values with the rest of the package. Turning BlueZ's objects into `ble` values is pure code.
 
 **Transport detection.** BlueZ's `Device1.Connected` covers Low Energy and Classic together. When BlueZ exposes its per-transport `Bearer` interfaces, the backend uses them. Without them, a random address proves Low Energy and anything else is reported as `Link.Unspecified`.

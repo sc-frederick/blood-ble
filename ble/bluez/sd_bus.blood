@@ -1,8 +1,7 @@
 /// The only file in this repository that calls C.
 ///
 /// Trust boundary:
-/// - The rest of the package sends with the `send_*` functions and receives with [[poll_bus]] and
-///   [[wait_bus]]. They exchange ordinary Blood values. A `sd_bus_message *` never leaves this file.
+/// - The rest of the package sends with [[send_request]] and receives with [[poll_bus]]. They exchange ordinary Blood values. A `sd_bus_message *` never leaves this file.
 /// - Text and bytes borrowed from a message are copied before the message is released.
 /// - No C callbacks are registered. [[poll_bus]] pulls messages with `sd_bus_process` and matches
 ///   replies by cookie, so foreign code never calls into Blood.
@@ -26,7 +25,8 @@ pub shareable extern service Sys {
     priv fn send(bus: RawBus, m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_send"
     priv fn send_no_reply(bus: RawBus, m: RawMessage, cookie: Option<std.ffi.MutPtr<u64>>) -> i32 = "sd_bus_send"
     priv fn process(bus: RawBus, mut out: Option<RawMessage>) -> i32 = "sd_bus_process"
-    priv fn wait(bus: RawBus, timeout_usec: u64) -> i32 = "sd_bus_wait"
+    priv fn fd(bus: RawBus) -> i32 = "sd_bus_get_fd"
+    priv fn events(bus: RawBus) -> i32 = "sd_bus_get_events"
 
     priv fn new_call(bus: RawBus, mut out: Option<RawMessage>, destination: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
     priv fn set_auto_start(m: RawMessage, on: i32) -> i32 = "sd_bus_message_set_auto_start"
@@ -137,9 +137,25 @@ priv fn Bus.send(bus: Bus, move call: Message) -> u64 needs { Sys } fails { ble.
     cookie
 }
 
+/// A call this package makes.
+priv enum Request {
+    /// Every object BlueZ exposes. Answered with `Answer.Objects`.
+    FetchObjects
+    /// A characteristic's value from the peripheral. Answered with `Answer.Bytes`.
+    Read { path: str }
+    /// Delivery of signals that match `rule`. Answered with `Answer.Done`.
+    ///
+    /// The bus counts rules, so adding one twice needs two removals.
+    AddMatch { rule: str }
+}
+
 /// How to decode an awaited reply.
 @derive(Copy, Eq, Show)
 priv enum Expect { Objects, Bytes, Nothing }
+
+/// A call whose reply is still wanted.
+@derive(Copy)
+priv struct Awaited { cookie: u64, expect: Expect }
 
 priv enum Answer { Objects(Vec<Object>), Bytes(Vec<u8>), Done }
 
@@ -149,41 +165,46 @@ priv enum Incoming {
     Idle
     /// Something unrelated was handled, such as a late reply to a call that timed out.
     Skipped
-    /// The awaited call succeeded.
-    Answered(Answer)
-    /// The awaited call failed.
-    Refused(ble.Error)
+    /// An awaited call finished.
+    Replied { cookie: u64, outcome: Result<Answer, ble.Error> }
     Signalled(Signal)
 }
 
-/// Handles at most one message without blocking. `awaiting` is a cookie, or 0 to await no reply.
+/// Handles at most one message without blocking.
 ///
 /// Messages from one sender arrive in the order it sent them, so a caller that handles every
-/// signal before the awaited reply knows what BlueZ had announced when it replied.
+/// message in turn knows what BlueZ had announced when it sent each reply.
 ///
-/// Fails only when the bus connection is unusable or a signal cannot be decoded.
-priv fn poll_bus(bus: Bus, awaiting: u64, expect: Expect) -> Incoming needs { Sys } fails { ble.Error } {
+/// Fails only when the bus connection is unusable.
+priv fn poll_bus(bus: Bus, awaited: Vec<Awaited>) -> Incoming needs { Sys } fails { ble.Error } {
     let incoming: Option<RawMessage> = .None
     let progress = check(Sys.process(bus.raw, mut incoming), "reading from the system bus")?
     let .Some(raw) = incoming else { return if progress == 0 { .Idle } else { .Skipped } }
     let m = Message { raw }
     defer Message.release(move m)
-    let answers: u64 = 0
-    if Sys.reply_cookie(raw, mut answers) >= 0 {
-        if awaiting == 0 || answers != awaiting { return .Skipped }
-        let answer = try m.read_answer(expect)
-        return match move answer {
-            .Ok(value) => .Answered(value)
-            .Err(error) => .Refused(error)
+    let cookie: u64 = 0
+    if Sys.reply_cookie(raw, mut cookie) >= 0 {
+        for a in awaited {
+            if a.cookie == cookie { return .Replied { cookie, outcome: try m.read_answer(a.expect) } }
         }
+        return .Skipped
     }
-    if m.read_signal()? is .Some(signal) { .Signalled(signal.clone()) } else { .Skipped }
+    match move try m.read_signal() {
+        .Ok(.Some(signal)) => .Signalled(signal)
+        .Ok(.None) => .Skipped
+        .Err(_) => .Signalled(.Unreadable)
+    }
 }
 
-/// Blocks until the bus has something to handle or `timeout_ns` passes.
-priv fn wait_bus(bus: Bus, timeout_ns: u64) needs { Sys } fails { ble.Error } {
-    let waited = Sys.wait(bus.raw, timeout_ns / 1000 + 1)
-    if waited != -4 { let _ = check(waited, "waiting for the system bus")? } // EINTR: the caller polls again
+/// What to poll for before the bus can make progress.
+@derive(Copy, Eq)
+priv struct BusInterest { fd: i32, read: bool, write: bool }
+
+/// Fails when the bus connection is unusable. The descriptor belongs to the bus.
+priv fn bus_interest(bus: Bus) -> BusInterest needs { Sys } fails { ble.Error } {
+    let fd = check(Sys.fd(bus.raw), "polling the system bus")?
+    let events = check(Sys.events(bus.raw), "polling the system bus")?
+    BusInterest { fd, read: events & std.os.POLLIN.to_i32() != 0, write: events & std.os.POLLOUT.to_i32() != 0 }
 }
 
 priv fn Message.read_answer(m: Message, expect: Expect) -> Answer needs { Sys } fails { ble.Error } {
@@ -323,14 +344,16 @@ priv fn Message.read_value(m: Message, signature: str) -> Value needs { Sys } fa
     if kind == 'b' { .Flag(word != 0) } else { .Number(word) }
 }
 
-/// Asks for every object BlueZ exposes. Await it with `Expect.Objects`.
-priv fn send_fetch_objects(bus: Bus) -> u64 needs { Sys } fails { ble.Error } {
-    bus.send(bus.new_call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?)?
-}
-
-/// Asks the peripheral for a characteristic's value. Await it with `Expect.Bytes`.
-priv fn send_read(bus: Bus, path: str) -> u64 needs { Sys } fails { ble.Error } {
-    bus.send(bus.new_read_call(path)?)?
+/// Sends `request` without waiting. [[poll_bus]] returns its reply under the returned cookie.
+priv fn send_request(bus: Bus, request: Request) -> Awaited needs { Sys } fails { ble.Error } {
+    match request {
+        .FetchObjects => {
+            let call = bus.new_call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?
+            Awaited { cookie: bus.send(move call)?, expect: .Objects }
+        }
+        .Read { path } => Awaited { cookie: bus.send(bus.new_read_call(path)?)?, expect: .Bytes }
+        .AddMatch { rule } => Awaited { cookie: bus.send(bus.new_match_call("AddMatch", rule)?)?, expect: .Nothing }
+    }
 }
 
 priv fn Bus.new_read_call(bus: Bus, path: str) -> Message needs { Sys } fails { ble.Error } {
@@ -340,14 +363,7 @@ priv fn Bus.new_read_call(bus: Bus, path: str) -> Message needs { Sys } fails { 
     call
 }
 
-/// Asks the bus to deliver signals matching `rule`. Await it with `Expect.Nothing`.
-///
-/// The bus counts rules, so adding one twice needs two removals.
-priv fn send_add_match(bus: Bus, rule: str) -> u64 needs { Sys } fails { ble.Error } {
-    bus.send(bus.new_match_call("AddMatch", rule)?)?
-}
-
-/// Withdraws a rule added with [[send_add_match]]. No reply comes back.
+/// Withdraws a rule added with `Request.AddMatch`. No reply comes back.
 priv fn send_remove_match(bus: Bus, rule: str) needs { Sys } fails { ble.Error } {
     let call = bus.new_match_call("RemoveMatch", rule)?
     defer Message.release(move call)

@@ -3,11 +3,11 @@ Package {
     name: "battery"
     src: "."
     entry: "battery.main"
-    caps: [.Clock, .Env, .Stdio]
+    caps: [.Clock, .Env, .Net, .Stdio]
     test_caps: []
     deps: [
         Dep { name: "ble", caps: [] }
-        Dep { name: "ble.bluez", caps: [.Clock], allow_ffi: true }
+        Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
     ]
     test_deps: [Dep { name: "ble.testing", caps: [] }]
 }

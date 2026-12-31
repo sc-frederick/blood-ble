@@ -1,35 +1,53 @@
-/// Checks every interleaving of link loss, reconnection and reads in a small model of the backend.
+/// Checks every interleaving of link loss, reconnection, attaching and reading in a small model.
 ///
 /// The model covers the protocol in `live.blood`, not its code: BlueZ appends signals and replies
-/// to one ordered queue, and the backend takes them in order. `tests/bus` checks the real code.
+/// to one ordered queue, and any task may handle the next message while another is between steps.
+/// `tests/bus` checks the real code.
 namespace ble.bluez
 
 priv const MAX_LINKS: u64 = 3
+priv const MAX_CALLS: u64 = 4
 
-/// A message on its way to the backend. `link` numbers the connection it is about.
+/// A message on its way to the backend. `link` numbers the connection it came from.
 @derive(Copy, Eq, Hash, Show)
-priv enum Note { Lost, Value { link: u64 } }
+priv enum Note { Lost, Snapshot { link: u64, call: u64 }, Value { link: u64, call: u64 } }
+
+/// What the modelled application task is doing.
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase {
+    Detached
+    /// Waiting for the object tree.
+    Fetching { call: u64 }
+    /// Holding a snapshot of connection `link`, not yet recorded as a session.
+    Fetched { link: u64 }
+    Attached { link: u64 }
+    Reading { link: u64, call: u64 }
+    /// A read in a session on `link` returned a value from `from`.
+    Returned { link: u64, from: u64 }
+}
 
 @derive(Eq, Hash, Show)
 priv struct Race {
-    /// The current or latest connection.
     link: u64 = 1
     up: bool = true
     queue: Vec<Note> = []
-    /// Whether BlueZ still has to answer a read.
-    asked: bool = false
-    /// Whether the application still awaits a read. The session always belongs to link 1.
-    waiting: bool = false
-    attached: bool = true
-    returned: Option<u64> = .None
+    calls: u64 = 0
+    /// A call BlueZ has yet to answer.
+    asked: Option<u64> = .None
+    phase: Phase = .Detached
+    /// Whether a signal has been handled since the change waiter was registered.
+    changed: bool = false
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Move { Drop, Reconnect, Ask, Answer, Receive }
+priv enum Move { Drop, Reconnect, Fetch, Commit, Read, Answer, Receive }
 
-/// `ignores_signals` plants the bug this protocol exists to prevent.
+/// The bugs this protocol exists to prevent.
+@derive(Copy, Eq)
+priv enum Fault { Correct, IgnoresSignals, CommitsStaleSnapshot }
+
 @derive(Copy)
-priv struct RaceModel { ignores_signals: bool }
+priv struct RaceModel { fault: Fault }
 
 impl verify.Model<Race, Move> for RaceModel {
     fn init(m: RaceModel, mut out: Vec<Race>) {
@@ -40,9 +58,13 @@ impl verify.Model<Race, Move> for RaceModel {
         let _ = m
         if s.up { out.push(.Drop) }
         if !s.up && s.link < MAX_LINKS { out.push(.Reconnect) }
-        if s.attached && !s.waiting && s.returned.is_none() { out.push(.Ask) }
+        if s.calls < MAX_CALLS {
+            if s.phase is .Detached { out.push(.Fetch) }
+            if s.phase is .Attached { .. } { out.push(.Read) }
+        }
+        if s.phase is .Fetched { .. } { out.push(.Commit) }
         // Object paths are reused, so BlueZ answers from whichever connection is up.
-        if s.asked && s.up { out.push(.Answer) }
+        if s.asked.is_some() && s.up { out.push(.Answer) }
         if !s.queue.is_empty() { out.push(.Receive) }
     }
     fn step(m: RaceModel, s: Race, a: Move) -> Option<Race> {
@@ -56,28 +78,46 @@ impl verify.Model<Race, Move> for RaceModel {
                 next.up = true
                 next.link += 1
             }
-            .Ask => {
-                next.asked = true
-                next.waiting = true
+            .Fetch => {
+                next.calls += 1
+                next.asked = .Some(next.calls)
+                next.changed = false
+                next.phase = .Fetching { call: next.calls }
+            }
+            .Commit => {
+                if s.phase is .Fetched { link } {
+                    let stale = s.changed && m.fault != .CommitsStaleSnapshot
+                    next.phase = if stale { .Detached } else { .Attached { link } }
+                }
+            }
+            .Read => {
+                if s.phase is .Attached { link } {
+                    next.calls += 1
+                    next.asked = .Some(next.calls)
+                    next.phase = .Reading { link, call: next.calls }
+                }
             }
             .Answer => {
-                next.asked = false
-                next.queue.push(.Value { link: s.link })
+                let call = s.asked ?? 0
+                next.asked = .None
+                // Only a fetch leaves its caller in `Fetching`. An abandoned read's reply is ignored.
+                let fetching = s.phase == .Fetching { call }
+                next.queue.push(if fetching { .Snapshot { link: s.link, call } } else { .Value { link: s.link, call } })
             }
             .Receive => {
-                let note = s.queue[0]
                 next.queue = s.queue.slice(1, s.queue.len())
-                match note {
+                match s.queue[0] {
                     .Lost => {
-                        if !m.ignores_signals {
-                            next.attached = false
-                            next.waiting = false
-                        }
+                        next.changed = true
+                        let ends = match s.phase { .Attached { .. } | .Reading { .. } => true, _ => false }
+                        if ends && m.fault != .IgnoresSignals { next.phase = .Detached }
                     }
-                    .Value { link } => {
-                        if s.waiting {
-                            next.waiting = false
-                            next.returned = .Some(link)
+                    .Snapshot { link, call } => {
+                        if (s.phase == .Fetching { call }) { next.phase = .Fetched { link } }
+                    }
+                    .Value { link: from, call } => {
+                        if s.phase is .Reading { link, call: wanted } {
+                            if call == wanted { next.phase = .Returned { link, from } }
                         }
                     }
                 }
@@ -87,8 +127,8 @@ impl verify.Model<Race, Move> for RaceModel {
     }
     fn check(m: RaceModel, s: Race, mut broken: Vec<verify.FailureId>) {
         let _ = m
-        if s.returned is .Some(link) {
-            if link != 1 { broken.push(verify.FailureId.invariant("state", .Custom("read_crossed_connections"))) }
+        if s.phase is .Returned { link, from } {
+            if link != from { broken.push(verify.FailureId.invariant("state", .Custom("read_crossed_connections"))) }
         }
     }
 }
@@ -96,16 +136,22 @@ impl verify.Model<Race, Move> for RaceModel {
 impl verify.Named<Move> for RaceModel {
     fn action_name(m: RaceModel, a: Move) -> str {
         let _ = m
-        match a { .Drop => "drop", .Reconnect => "reconnect", .Ask => "ask", .Answer => "answer", .Receive => "receive" }
+        "$a"
     }
 }
 
-test "a read never returns a value from a later connection" {
-    let explored = verify.spec<RaceModel, Race, Move>(RaceModel { ignores_signals: false }).try_explore(.{ name: "session" })
-    explored.verdict.assert_proved()
+priv fn verdict(fault: Fault) -> verify.Proof<Move> {
+    verify.spec<RaceModel, Race, Move>(RaceModel { fault }).try_explore(.{ name: "session" }).verdict
+}
+
+test "a read never returns a value from another connection" {
+    verdict(.Correct).assert_proved()
 }
 
 test "the model catches a backend that ignores link loss" {
-    let explored = verify.spec<RaceModel, Race, Move>(RaceModel { ignores_signals: true }).try_explore(.{ name: "session" })
-    explored.verdict.assert_violated()
+    verdict(.IgnoresSignals).assert_violated()
+}
+
+test "the model catches a session recorded from a stale snapshot" {
+    verdict(.CommitsStaleSnapshot).assert_violated()
 }

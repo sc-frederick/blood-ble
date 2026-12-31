@@ -14,6 +14,8 @@ fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central }
 }
 ```
 
+Several tasks can use the library at once. Cancelling a task's scope ends its call with `Cancelled`.
+
 A session ends if the device disconnects, and its ids then fail with `StaleHandle`, even after a reconnect. Closing a session leaves the device connected. The library never pairs, connects or disconnects a device.
 
 ## Packages
@@ -25,6 +27,14 @@ A session ends if the device disconnects, and its ids then fail with `StaleHandl
 | [`ble.testing`](ble/testing/) | Simulated peripherals for tests without hardware. |
 
 Your code asks for `needs { ble.Central }`. The program's `main` picks the backend with `provide { ble.bluez.Live }`, and a test uses `provide { ble.testing.Sim(peripherals) }`.
+
+A program that uses the Linux backend lists `.Clock` and `.Net` in its own `caps` and allows the C calls:
+
+```blood
+Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
+```
+
+Blood requires `.Net` to wait on the D-Bus socket. The library makes no network connections.
 
 ## Try the battery example
 

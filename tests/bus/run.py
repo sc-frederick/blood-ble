@@ -41,10 +41,16 @@ PROBES += [("keeps a session through unrelated signals", {"after_first_read": "u
 CASES += [(name, scenario, 0, output, reads, PROBE) for name, scenario, output, reads in PROBES]
 CASES += [("times out on a silent peripheral", {"hang": True}, 1, "first: TimedOut", 1, PROBE)]
 CASES += [("wakes a blocked read on link loss", {"hang": True, "during_read": "link_loss"}, 1, "first: StaleHandle", 1, PROBE)]
+# Later replies come first, so each reply must reach the call that asked for it.
+CASES += [("reads in parallel", {"values": [[1], [2], [3], [4]], "delays_ms": [400, 300, 200, 100]}, 0,
+           "values: 1,2,3,4\n", 4, PROBE, "parallel")]
+CASES += [("cancels one call and keeps others going", {"values": [[1], [2]], "hang_at": "0002"}, 0,
+           "stopped: timeout, quick: true\nattached: true\nbeside: true, closed: true, quick: true\n", 3, PROBE, "cancel")]
+CASES += [("never crosses connections under stress", {"flap": True}, 0, "crossed: 0, enough: true", None, PROBE, "stress")]
 
 
 def run_case(case):
-    name, scenario, status, expected, reads, program = (*case, BATTERY)[:6]
+    name, scenario, status, expected, reads, program, *args = case if len(case) > 5 else (*case, BATTERY)
     fake = None
     with tempfile.TemporaryDirectory() as tmp:
         daemon = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address", f"--address=unix:path={tmp}/bus"],
@@ -59,11 +65,11 @@ def run_case(case):
                 if fake.stdout.readline().strip() != "ready":
                     return name, "the fake BlueZ did not start"
             start = time.monotonic()
-            got = subprocess.run([program], env=env, capture_output=True, text=True, timeout=30)
+            got = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=30)
             took = time.monotonic() - start
             lines = open(log).read().split()
             calls = [line for line in lines if not line.startswith("rules=")]
-            rules = {line for line in lines if line.startswith("rules=")}
+            rules = [int(line[6:]) for line in lines if line.startswith("rules=")]
         finally:
             for process in (fake, daemon):
                 if process:
@@ -74,8 +80,13 @@ def run_case(case):
         return name, f"exit {got.returncode}, output:\n{output}"
     if (reads is not None and calls.count("ReadValue") != reads) or set(calls) - {"GetManagedObjects", "ReadValue"}:
         return name, f"unexpected calls: {calls}"
-    if rules - {"rules=0", "rules=4"}:
-        return name, f"match rules leaked: {rules}"
+    stress = args == ["stress"]
+    if any(count > (16 if stress else 4) for count in rules) or (stress and rules[-1] != 0):
+        return name, f"match rules leaked: {rules[-20:]}"
+    if args == ["parallel"] and not 390 < int(output.split("took: ")[1]) < 700:
+        return name, f"reads did not overlap:\n{output}"
+    if stress:
+        print(output, end="")
     if scenario and scenario.get("hang"):
         low, high = (0, 2) if scenario.get("during_read") else (2.9, 5)
         if not low < took < high:

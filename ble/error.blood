@@ -22,6 +22,8 @@ pub enum Error {
     Busy
     /// The deadline passed. The operation may still have taken effect.
     TimedOut
+    /// The task's scope was cancelled. The operation may still have taken effect.
+    Cancelled
     /// The session is closed or the attribute no longer exists. Attach again for new handles.
     StaleHandle
     /// The backend sent data that does not follow its documented contract.

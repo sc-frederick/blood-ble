@@ -6,6 +6,7 @@ each method call it receives to LOG_FILE.
 
 import json
 import os
+import random
 import sys
 
 from gi.repository import Gio, GLib
@@ -27,6 +28,8 @@ values = scenario.get("values", [[57]])
 connected = scenario.get("connected", True)
 resolved = "resolve_after_ms" not in scenario
 reads = 0
+link = 1  # Numbers the current connection. The "flap" scenario returns it as every value
+# and as the characteristic's UUID, so a reader can tell which connection it attached to.
 
 
 def objects():
@@ -49,7 +52,7 @@ def objects():
     }
     for i in range(len(values)):
         tree[f"{SERVICE}/char{i + 2:04x}"] = {"org.bluez.GattCharacteristic1": {
-            "UUID": v("s", "00002a19" + BASE), "Service": v("o", SERVICE), "Flags": v("as", ["read"])}}
+            "UUID": v("s", (f"0000{link:04x}" if scenario.get("flap") else "00002a19") + BASE), "Service": v("o", SERVICE), "Flags": v("as", ["read"])}}
     return tree
 
 
@@ -94,6 +97,27 @@ def act(event):
     return False
 
 
+def flap():
+    """Drops and restores the link forever, a few milliseconds apart."""
+    global connected, link
+    connected = not connected
+    link += connected
+    changed("org.bluez.Device1", "Connected", connected)
+    GLib.timeout_add(random.randint(3, 30) if connected else random.randint(0, 3), flap)
+    return False
+
+
+def answer(call, index):
+    if scenario.get("flap"):
+        if connected:
+            call.return_value(GLib.Variant("(ay)", ([link >> 8, link & 255],)))
+        else:
+            call.return_dbus_error("org.bluez.Error.NotConnected", "link is down")
+    else:
+        call.return_value(GLib.Variant("(ay)", (values[index],)))
+    return False
+
+
 def resolve():
     global resolved
     resolved = True
@@ -117,7 +141,7 @@ def on_call(_bus, sender, path, _interface, method, _args, call):
         call.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects(),)))
     elif scenario.get("error"):
         call.return_dbus_error(scenario["error"], "scripted failure")
-    elif scenario.get("hang"):
+    elif scenario.get("hang") or path[-4:] == scenario.get("hang_at"):
         held.append(call)
         if scenario.get("during_read"):
             GLib.timeout_add(200, act, scenario["during_read"])
@@ -127,7 +151,13 @@ def on_call(_bus, sender, path, _interface, method, _args, call):
         # Signals sent before the reply, as when a device reconnects while a read is queued.
         if reads == 2 and scenario.get("before_second_reply"):
             act(scenario["before_second_reply"])
-        call.return_value(GLib.Variant("(ay)", (values[int(path[-4:], 16) - 2],)))
+        index = int(path[-4:], 16) - 2
+        if scenario.get("flap"):
+            GLib.timeout_add(random.randint(0, 4), answer, call, index)
+        elif scenario.get("delays_ms"):
+            GLib.timeout_add(scenario["delays_ms"][index], answer, call, index)
+        else:
+            answer(call, index)
         if reads == 1 and scenario.get("after_first_read"):
             act(scenario["after_first_read"])
 
@@ -144,4 +174,6 @@ Gio.bus_own_name_on_connection(bus, "org.bluez", Gio.BusNameOwnerFlags.NONE, lam
 if not resolved:
     # Counted from startup, so the example is waiting by then.
     GLib.timeout_add(scenario["resolve_after_ms"], resolve)
+if scenario.get("flap"):
+    GLib.timeout_add(20, flap)
 GLib.MainLoop().run()

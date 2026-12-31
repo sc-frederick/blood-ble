@@ -14,7 +14,10 @@ namespace ble
 /// - Ids from an ended session fail with `Error.StaleHandle`. A read never returns a value from a
 ///   later connection, and a read in progress fails as soon as the backend learns that the
 ///   session ended.
-/// - `detach` accepts a session that has already ended.
+/// - Tasks can call operations at the same time. Closing or losing a session fails the reads that
+///   other tasks have in progress on it.
+/// - Cancelling a task scope ends its waiting operations with `Error.Cancelled`.
+/// - `detach` never waits, so it is safe in a cancelled scope. It accepts a session that has already ended.
 pub shareable service Central {
     /// Lists local adapters.
     fn adapters() -> Vec<Adapter> fails { Error }
