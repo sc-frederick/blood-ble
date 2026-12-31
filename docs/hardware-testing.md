@@ -12,23 +12,20 @@ These steps only read from a device that is already connected.
 
 Do not commit the output. It contains addresses and device names.
 
-## Test link loss
+## Test with the board
 
-This disconnects the peripheral. Get its owner's permission first.
+A test board covers most behavior without risk to anyone's device. [Its README](../tests/hardware/README.md) explains how to install and run it. `tests/hardware/run.py` checks scanning, reads, writes, descriptors, notifications, indications, refusals, link loss, connecting, cancellation, small packets, changed services and random addresses. It takes about three minutes.
 
-1. Run `blood build --dev bus_probe.main -o out/bus_probe && out/bus_probe watch ADDRESS`. It reads three standard characteristics at once, then prints `ready` and reads the battery repeatedly for up to 60 seconds.
-2. After `ready`, run `bluetoothctl disconnect ADDRESS`, then `bluetoothctl connect ADDRESS`.
-3. Expect `StaleHandle` and `attached: false` after the loss, then `old id stale: true` and a battery level from the new session.
-4. Check that the peripheral is connected and paired, and that other devices stayed connected.
+## Test another device
 
-## Test notifications
+The board's probe also works with any other device. It obeys one command per line, as listed in `tests/hardware/probe/main.blood`. Disconnecting, connecting and subscribing need the owner's permission. Subscribing writes the standard setting that turns a characteristic's notifications on.
 
-Subscribing writes the standard setting that turns a characteristic's notifications on, and closing turns it off. Get the owner's permission first. The probe uses the standard Battery Level and Heart Rate Measurement characteristics, and prints counts instead of values.
-
-1. Start `gdbus monitor --system --dest org.bluez`.
-2. Run `out/bus_probe listen ADDRESS`. It cancels a read, overlaps several, then listens for 20 seconds.
-3. Check that the number of heart rate notifications matches the monitor's `Value` changes, and that `Notifying` returns to its earlier state.
-4. To include link loss, run `out/bus_probe listen_loss ADDRESS`. Disconnect and reconnect the device after `ready`. Expect `StaleHandle`, then five notifications in a new session.
+1. Start `gdbus monitor --system --dest org.bluez` in a second terminal.
+2. Run `blood build --dev hw_probe.main -o out/hw_probe && out/hw_probe ADDRESS`.
+3. Enter `connect 60000`, then `read_kind UUID 10000` with a readable standard characteristic. `read_kind` does not print the value.
+4. Enter `remember UUID`, `disconnect 15000` and `read_old`. Expect `StaleHandle`.
+5. Enter `connect 60000` again. Check that a new read works.
+6. Check that the device is still paired and that other devices stayed connected.
 
 ## Test writes
 
@@ -47,10 +44,17 @@ Use a dedicated test peripheral with a documented, reversible value. Get permiss
 | 2026-12-30 | Same system, Clang 22.1.8 release build, with session signals | Same peripheral | Three runs each read 100%. The monitor showed three `Value` changes and no connection changes. |
 | 2026-12-30 | Same system, `--dev` build, with cancellation and concurrency | Same peripheral | One link-loss run. Three simultaneous reads succeeded. After 13 more reads the peripheral was disconnected, and the next read failed with `StaleHandle`. After it reconnected, the old id still failed and a new session read 100%. The peripheral stayed paired, and the headset was connected before and after. |
 | 2026-12-30 | Same system, `--dev` build, with notifications | Same peripheral | A cancelled read ended after 5 ms and the next read succeeded. Four overlapping reads of one characteristic succeeded. In 20 seconds, 23 heart rate notifications arrived, matching the monitor's 23 `Value` changes. The monitor showed no connection changes to paired devices, and `Notifying` returned to false. In a second run the stream ended with `StaleHandle` on a disconnect, and a new session received notifications after the reconnect. |
+| 2026-12-30 and 31 | Same system, `--dev` build, with scanning and connecting | ESP32-C6 test board, not paired | The board suite passed three times with 105 checks, and once more on the final code with 115. This includes ten reconnects, 500 notifications in order, confirmed indications, 512-byte values, a burst of 100 commands and cancelled connections. Two other devices stayed connected. |
+| 2026-12-31 | Same system and build | Same board, random address | Connecting, disconnecting and giving up an attempt all worked. These checks are part of the 115. |
+| 2026-12-31 | Same system and build | The board | `follow` printed battery changes, survived a board reset and printed again after reconnecting. |
+| 2026-12-31 | Same system and build | Commercial LE wearable, bonded | The battery level matched BlueZ. One cancelled read and four overlapping reads worked. 45 heart rate notifications arrived in 20 seconds. Three cycles of disconnect and reconnect, one through a scan, each ended the old ids and gave a working session. Reconnecting took 24 to 40 seconds, mostly BlueZ's service discovery. The device stayed paired and the headset stayed connected. |
 
 ## Not yet tested on hardware
 
-- Writes with and without response.
-- Indications.
-- Losing the link by going out of range. The runs above used an explicit disconnect. Shutting the peripheral in a metal box would test this without walking away.
+- A release build with scanning and connecting. The release build passes every test against the fake BlueZ.
+- Losing the link by going out of range. Resetting the board drops the link without a goodbye, which is close.
 - A Bluetooth daemon restart, which would drop every connected device.
+- A device with Low Energy and Classic connections at once.
+- Services that change during a connection.
+- Two test peripherals at once.
+- BlueZ versions other than 5.88, and BlueZ without `Experimental = true`.

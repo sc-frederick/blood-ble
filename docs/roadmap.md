@@ -8,16 +8,27 @@
 
 **Cancellation and concurrency.** Any number of tasks can use the backend at once, and a slow call delays only its own caller. Cancelling a task's scope ends its call with `Cancelled`. Covered by the fake BlueZ, including a stress run that drops the link during overlapping calls. Simultaneous reads of three different characteristics also worked on a real peripheral. Cancelling a read and overlapping reads of one characteristic also worked there.
 
-**Notifications and indications.** A subscription delivers values in order from a bounded buffer and reports how many were lost if the application falls behind. It ends with its session, after the values that had already arrived. Closing it leaves other programs' subscriptions alone. Covered by unit tests, the simulator, the fake BlueZ with a stress run that drops the link, and heart rate notifications from a real peripheral across one disconnect. Indications have not been tried on hardware.
+**Notifications and indications.** A subscription delivers values in order from a bounded buffer and reports how many were lost if the application falls behind. It ends with its session, after the values that had already arrived. Closing it leaves other programs' subscriptions alone. Covered by unit tests, the simulator, the fake BlueZ with a stress run that drops the link, and heart rate notifications from a real peripheral across one disconnect. Indications work with the test board.
 
 **Simulated delays.** The simulator can stop a device from answering, so an application can test timeouts, cancellation and link loss during a call.
 
-**Writes.** Applications choose whether to wait for a peripheral response. The simulator records accepted writes and can reject or stall them. Fake BlueZ tests check the exact mode, bytes and number of calls, including during link loss, daemon restarts and late replies. Both modes still need hardware validation.
+**Writes.** Applications choose whether to wait for a peripheral response. The simulator records accepted writes and can reject or stall them. Fake BlueZ tests check the exact mode, bytes and number of calls, including during link loss, daemon restarts and late replies. Both modes also work on a test board, which checked every byte.
+
+**Scanning.** A scan reports devices in range with their advertised data, filtered by service, address, name or signal strength. Each device takes one place in a bounded buffer. A scan leaves other programs' scans alone and ends if the program does.
+
+**Connecting.** `connect` and `disconnect` are explicit. A failed, late or cancelled attempt is undone. `ble.Backoff` and `Error.is_transient` help an application reconnect, and the [`follow`](../examples/follow/main.blood) example shows how.
+
+**Descriptors.** List, read and write them.
+
+**Test board.** An ESP32 with [scriptable firmware](../tests/hardware/README.md) checks the library over a real radio, including indications, refused operations, bursts, sudden silence, small packets, changed services and random addresses.
 
 ## Known gaps
 
 - Signals are handled only while the application is using the backend. An idle application learns that a session ended at its next call. If signals pile up for too long, the bus may close the connection, which ends every session.
-- If the connection to the system bus itself fails, every session ends and later calls to attach or list devices fail with `Unavailable`. Provide the layer again to recover.
+- If the connection to the system bus itself fails, every session, scan and subscription ends. The next call that needs no session opens a new connection.
+- A device can have a Classic connection as well. Giving up a connection attempt to one takes effect when BlueZ finishes the attempt, and only if the application is still using the backend. On BlueZ 5.88, `disconnect` may time out if such a device has a random address.
+- BlueZ does not say why a connection failed beyond a short text, or whether a read failed because the device is not paired. Such a read can end in `TimedOut` or `StaleHandle`.
+- A service that changes during a connection ends the session, but this has only been tested with the fake BlueZ.
 - Cancelling a read or write stops the wait. BlueZ or the peripheral may still finish the operation.
 - BlueZ reports a read and a notification the same way, so a read by any program may add a value to a subscription.
 - Two parts of a program cannot subscribe to the same characteristic separately. The second attempt fails with `Busy`.
@@ -25,8 +36,8 @@
 
 ## Next
 
-1. **Scanning.** Time limits and filters, with each match rechecked locally.
-2. **Connecting.** Explicit connect and disconnect, then reconnection helpers.
-3. **Release.** Arm64, a second real peripheral, API docs and a tagged version.
+1. **Release.** Publish the repository, run CI, choose a version and tag it.
+2. **Arm64.** Run on real hardware. It has been tested only in emulation.
+3. **More systems.** Other BlueZ versions, and BlueZ without experimental features. Only 5.88 with them on has met real devices.
 
 The simulator, the fake BlueZ and the examples grow with each step.
