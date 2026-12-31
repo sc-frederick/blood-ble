@@ -70,6 +70,11 @@ def objects():
             char["MTU"] = v("q", 64)
     if scenario.get("bearer"):
         tree[DEVICE]["org.bluez.Bearer.LE1"] = {"Connected": v("b", connected)}
+        if scenario.get("bearer_empty"):
+            # BlueZ 5.85 lists the interface but hides what it calls experimental, which is all of it.
+            tree[DEVICE]["org.bluez.Bearer.LE1"] = {}
+        elif not scenario.get("bearer_silent"):
+            tree[DEVICE]["org.bluez.Bearer.LE1"]["Connectable"] = v("b", True)
     if scenario.get("classic"):
         tree[DEVICE]["org.bluez.Bearer.BREDR1"] = {"Connected": v("b", True)}
     if scenario.get("other"):
@@ -284,7 +289,7 @@ def set_connected(value):
     global connected, resolved
     connected = value
     unresolved = scenario.get("link", {}).get("never_resolves")
-    changed("org.bluez.Bearer.LE1" if scenario.get("bearer") else "org.bluez.Device1", "Connected", value)
+    changed("org.bluez.Bearer.LE1" if scenario.get("bearer") and not scenario.get("bearer_empty") else "org.bluez.Device1", "Connected", value)
     if value:
         changed("org.bluez.Device1", "Connected", True)
         resolved = False
@@ -298,6 +303,8 @@ def on_link(sender, interface, method, call):
     global connected
     how = scenario.get("link", {})
     log.write(f"via={interface}\n")
+    if scenario.get("bearer_silent") and interface != "org.bluez.Device1":
+        return  # BlueZ 5.85 has these methods if experimental features are on, but never answers.
     if method == "Connect":
         if how.get("service_stops"):
             os._exit(0)
@@ -316,6 +323,8 @@ def on_link(sender, interface, method, call):
             call.return_dbus_error("org.bluez.Error.InProgress", "connecting")
         else:
             connecting.append(call)
+            if how.get("classic_drops_ms"):
+                GLib.timeout_add(how.pop("classic_drops_ms"), classic_drops)
             if how.get("others_cancel_ms"):
                 GLib.timeout_add(how.pop("others_cancel_ms"), cancelled_by_others)
             elif how.get("hang_once"):
@@ -328,6 +337,9 @@ def on_link(sender, interface, method, call):
         return  # BlueZ 5.88 neither disconnects nor answers here if the address is random.
     if how.get("disconnect_error"):
         call.return_dbus_error(how["disconnect_error"], "scripted failure")
+    elif connecting and how.get("survives_cancel"):
+        # BlueZ 5.88 does this to an attempt that began beside a Classic connection which has dropped since.
+        call.return_value(None)
     elif connecting and interface == "org.bluez.Device1":
         attempt = connecting.pop()
         if attempt == "foreign":
@@ -374,6 +386,12 @@ def finish_connecting():
             call.return_value(None)
         if how.get("drops_after_ms"):
             GLib.timeout_add(how["drops_after_ms"], foreign_reconnect)
+    return False
+
+
+def classic_drops():
+    scenario["classic"] = False
+    changed("org.bluez.Device1", "Connected", False)
     return False
 
 

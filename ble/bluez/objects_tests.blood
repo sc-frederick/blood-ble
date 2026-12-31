@@ -61,6 +61,31 @@ test "the Low Energy bearer overrides Device1.Connected" {
     assert readiness([dual], DEV)? == .Disconnected
 }
 
+test "connects through the Low Energy bearer only where BlueZ is known to answer there" {
+    let experimental = device(false, "random")
+    experimental.interfaces.push(bearer(BEARER_LE, false))
+    assert link_interface([experimental], DEV) == DEVICE
+    assert link_interface([device(false, "random")], DEV) == DEVICE
+    for marked in [BEARER_LE, BEARER_CLASSIC] {
+        let stable = device(false, "public")
+        stable.interfaces.push(bearer(BEARER_LE, false))
+        stable.interfaces.push(bearer(BEARER_CLASSIC, false))
+        for i in 1..3 { if stable.interfaces[i].name == marked { stable.interfaces[i].properties.push(flag("Connectable", true)) } }
+        assert link_interface([stable.clone()], DEV) == BEARER_LE
+        assert link_interface([stable], "/org/bluez/hci0/dev_other") == DEVICE
+    }
+}
+
+test "a bearer interface without properties says nothing about the connection" {
+    for (connected, address_type, expected) in [(true, "random", ble.Link.LowEnergy), (true, "public", .Unspecified), (false, "random", .Disconnected)] {
+        let hidden = device(connected, address_type)
+        hidden.interfaces.push(Interface { name: BEARER_LE, properties: [] })
+        assert link_of(hidden)? == expected
+        hidden.interfaces.push(Interface { name: BEARER_CLASSIC, properties: [] })
+        assert link_of(hidden)? == expected
+    }
+}
+
 test "a Classic-only device is not listed" {
     let classic = device(true, "public")
     classic.interfaces.push(bearer(BEARER_CLASSIC, true))

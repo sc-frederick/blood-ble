@@ -102,6 +102,9 @@ pub fn connect(device: DeviceId, timeout: std.time.Duration) -> Session needs { 
 ///
 /// Every session on the device has ended when this returns. Fails with `Error.NotConnected` if there
 /// is no connection. BlueZ takes about two seconds. The device stays paired.
+///
+/// A Bluetooth Classic connection to the same device stays up on BlueZ 5.88. On older versions it ends
+/// too, or this call times out if BlueZ runs with experimental features.
 pub fn disconnect(device: DeviceId, timeout: std.time.Duration) needs { Central } fails { Error } {
     Central.disconnect(device, timeout)?
 }

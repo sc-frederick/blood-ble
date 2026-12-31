@@ -49,12 +49,18 @@ Use a dedicated test peripheral with a documented, reversible value. Get permiss
 | 2026-12-31 | Same system and build | The board | `follow` printed battery changes, survived a board reset and printed again after reconnecting. |
 | 2026-12-31 | Same system and build | Commercial LE wearable, bonded | The battery level matched BlueZ. One cancelled read and four overlapping reads worked. 45 heart rate notifications arrived in 20 seconds. Three cycles of disconnect and reconnect, one through a scan, each ended the old ids and gave a working session. Reconnecting took 24 to 40 seconds, mostly BlueZ's service discovery. The device stayed paired and the headset stayed connected. |
 | 2026-12-31 | Same system and build | The board and the wearable, during one restart of the Bluetooth service | A waiting notification call and a waiting scan ended with `StaleHandle` on both devices. The same programs then scanned, reconnected, read and received notifications. A call made while the service was stopping wrongly reported `TimedOut`. It now reports `Unavailable`, which has been tested only with the fake BlueZ. |
+| 2026-12-31 | Same system and build, after the fixes for other BlueZ versions | The board | Two more full runs of 115 checks passed. In an earlier run one connection attempt timed out after 30 seconds, and the next nine then failed because BlueZ had forgotten the board. That step passed in all six repeats and every full run since, so the cause is unknown. |
+
+## Results with a virtual radio
+
+[`tests/bluez`](../tests/bluez/README.md#results) has the results for BlueZ 5.64 to 5.88. They do not count as hardware results.
 
 ## Not yet tested on hardware
 
 - A release build with scanning and connecting. The release build passes every test against the fake BlueZ.
 - Losing the link by going out of range. Resetting the board drops the link without a goodbye, which is close.
-- A device with Low Energy and Classic connections at once.
+- A device with Low Energy and Classic connections at once. This has been tested only with a [virtual radio](../tests/bluez/README.md).
 - Services that change during a connection.
 - Two test peripherals at once.
-- BlueZ versions other than 5.88, and BlueZ without `Experimental = true`.
+- BlueZ versions other than 5.88, and BlueZ without `Experimental = true`. These too have been tested only with a virtual radio.
+- Arm64.

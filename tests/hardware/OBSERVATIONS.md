@@ -71,6 +71,17 @@ Services, characteristics and descriptors stay on the bus after a disconnect, un
 
 `org.bluez.Bearer.LE1` was present on the board from the first scan, with `Paired`, `Bonded`, `Connected` and `Connectable`, plus `Role` while connected. `Interval`, `Latency` and `SupervisionTimeout` are in the manual page but were absent. Behavior without `Experimental = true` was not tried.
 
+### Other versions
+
+These come from the real BlueZ of each distribution with [virtual controllers](../bluez/README.md), not from hardware.
+
+- **Before 5.84** there is no bearer interface.
+- **In 5.85 without `-E`,** which is how Ubuntu 26.04 runs it, `Bearer.LE1` is listed on the device but has no properties. Its presence says nothing about the connection.
+- **In 5.85 with `-E`,** `Bearer.LE1` shows `Connected` correctly, but its `Connect` and `Disconnect` never answer and do nothing. `Device1.Connect` works. It has no `Connectable`. The manual pages list `Connectable` from 5.88, and stop calling the interface experimental there.
+- **`Device1.Connect` beside a Classic connection** fails at once in 5.85 with `org.bluez.Error.BREDR.ProfileUnavailable`. It does not try Low Energy.
+- **A cancellation can lose a race.** On 5.82, `Connect` was cancelled with `Device1.Disconnect` while the board began to advertise. In 3 of 10 rounds `Connect` failed with "br-connection-canceled", `Disconnect` succeeded and the link came up anyway. It stayed up. In two of those rounds BlueZ did not show it as connected. This was seen without the library, with the board answering within about 2 ms of the cancellation.
+- **In 5.88, a Classic connection can leave a Low Energy attempt stuck.** After `Bearer.LE1.Connect` started beside Classic and Classic then dropped, `Device1.Disconnect` succeeded but did not cancel the attempt. `Bearer.LE1.Connect` kept failing with `org.bluez.Error.InProgress` until the attempt ended by itself. In one try `Device1.Connect` was accepted, and both calls then succeeded.
+
 ## GATT objects
 
 - Characteristics have `MTU` (517, or 23 when the board allowed only that) and `Handle`. `Value` is present and empty before the first read.

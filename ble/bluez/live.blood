@@ -89,6 +89,13 @@ priv struct Dial {
 /// A `Disconnect` that BlueZ has not answered.
 priv struct HangUp { cookie: u64, device: str }
 
+/// A `Connect` that was cancelled but never answered.
+///
+/// BlueZ usually leaves these unanswered for good. BlueZ 5.88 goes on with one that began beside a
+/// Classic connection if that has dropped since, although it confirms the cancellation. If the
+/// attempt then succeeds, its connection must still be undone. There is at most one per device.
+priv struct Stray { cookie: u64, device: str, classic: bool = false }
+
 /// What a blocked call waits for.
 priv enum Awaiting {
     Reply(Awaited)
@@ -130,6 +137,7 @@ priv struct State {
     dials: Vec<Dial> = []
     last_dial: u64 = 0
     hang_ups: Vec<HangUp> = []
+    strays: Vec<Stray> = []
     waiters: Vec<Waiter>
     last_ticket: u64 = 0
     /// Calls that finished and must be woken once the lock is released.
@@ -174,6 +182,7 @@ priv fn State.awaited(st: State) -> Vec<Awaited> {
     for d in st.dials { if d.cookie != 0 { awaited.push(Awaited { cookie: d.cookie, expect: .Nothing }) } }
     for d in st.dials { if d.cancelling != 0 { awaited.push(Awaited { cookie: d.cancelling, expect: .Nothing }) } }
     for h in st.hang_ups { awaited.push(Awaited { cookie: h.cookie, expect: .Nothing }) }
+    for s in st.strays { awaited.push(Awaited { cookie: s.cookie, expect: .Nothing }) }
     awaited
 }
 
@@ -235,6 +244,7 @@ priv fn State.give_up(mut st: State, error: ble.Error) needs { Sys } {
     }
     st.dials.clear()
     st.hang_ups.clear()
+    st.strays.clear()
     for at in 0..st.scans.len() { st.finish_scan(at) }
     for at in 0..st.waiters.len() { st.settle(at, .Err(error.clone())) }
 }
@@ -281,6 +291,7 @@ priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answ
     st.settle_seed(cookie, outcome)
     st.settle_dial(cookie, outcome)
     st.settle_hang_up(cookie, outcome)
+    st.settle_stray(cookie, outcome)
     for at in 0..st.waiters.len() {
         if st.waiters[at].awaiting is .Reply(a) {
             if a.cookie == cookie && st.waiters[at].outcome.is_none() { st.settle(at, move outcome); return }
@@ -304,14 +315,36 @@ priv fn State.settle_seed(mut st: State, cookie: u64, outcome: Result<Answer, bl
 /// Applies the reply to a `Connect`, or to the `Disconnect` that cancels it.
 priv fn State.settle_dial(mut st: State, cookie: u64, outcome: Result<Answer, ble.Error>) needs { Sys } {
     for at in 0..st.dials.len() {
-        // BlueZ never answers a cancelled `Connect` on the bearer interface. Whatever it answers to the
-        // `Disconnect`, no attempt is left.
-        if st.dials[at].cancelling == cookie { st.remove_dial(at); return }
+        // BlueZ never answers a cancelled `Connect` on the bearer interface, so its answer to the
+        // `Disconnect` is the last thing to wait for.
+        if st.dials[at].cancelling == cookie {
+            if st.dials[at].cookie != 0 {
+                let stray = Stray { cookie: st.dials[at].cookie, device: st.dials[at].device.clone() }
+                st.strays.retain { s => s.device != stray.device }
+                st.strays.push(move stray)
+            }
+            st.remove_dial(at)
+            return
+        }
         if st.dials[at].cookie != cookie { continue }
         // Any error means that no connection came from this attempt.
         if outcome.is_err() { st.remove_dial(at); return }
         st.dials[at].cookie = 0
         if st.dials[at].abandoned { st.undo_dial(at) }
+        return
+    }
+}
+
+/// Ends the connection of a cancelled attempt that succeeded after all, unless something uses it.
+priv fn State.settle_stray(mut st: State, cookie: u64, outcome: Result<Answer, ble.Error>) needs { Sys } {
+    for at in 0..st.strays.len() {
+        if st.strays[at].cookie != cookie { continue }
+        let device = st.strays[at].device.clone()
+        let interface = hang_up_interface(st.strays[at].classic)
+        let _ = try st.strays.remove(at)
+        let wanted = st.is_used(device)
+        for d in st.dials { if d.device == device { wanted = true } }
+        if outcome.is_ok() && !wanted { let _ = st.send_disconnect(device, interface) }
         return
     }
 }
@@ -490,6 +523,10 @@ priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
         if st.scans[at].sightings.is_closed() { continue }
         if ends_scan(signal, st.scans[at].adapter) { st.end_scan(at); continue }
         if st.scans[at].seeded { st.sight(at, observe(mut st.scans[at].known, signal, st.scans[at].adapter)) }
+    }
+    for at in 0..st.strays.len() {
+        if starts_classic_link(signal, st.strays[at].device) { st.strays[at].classic = true }
+        if ends_all_links(signal, st.strays[at].device) { st.strays[at].classic = false }
     }
     let dial: u64 = 0
     while dial < st.dials.len() {

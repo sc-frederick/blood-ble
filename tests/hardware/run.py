@@ -9,6 +9,7 @@ It connects to, disconnects and removes only the board. Everything the library d
 outside it, by the board or through a separate D-Bus connection.
 """
 
+import os
 import subprocess
 import sys
 import threading
@@ -16,7 +17,9 @@ import time
 
 from board import Board, BoardError
 from selftest import ADAPTER, BATTERY, BOTH, CUSTOM, DENIED, DESCRIBED, DESCRIPTION, DEVICE, EXTRA, INDICATE, NOTIFY, \
-    PATTERN, PATTERN_BYTES, SERVICE, SIG, TWIN, VALUE, WRITE_ONLY, Bluez, Variant
+    PATTERN, PATTERN_BYTES, SERVICE, SIG, TWIN, VALUE, WRITE_ONLY, Bluez, BluezError, Variant
+
+VIRTUAL = os.environ.get("BLE_BOARD") == "virtual"  # See tests/bluez/run.sh.
 
 
 class Probe:
@@ -148,10 +151,13 @@ class Suite:
         self.fails("refuses a second scan", ("scan", SERVICE, 8, "-"), "Busy")
         took, ok, got = self.probe("sighting", 20000)
         rssi = int(got.split()[0][5:]) if ok else 0
-        self.check("finds the board", ok and f"service={SERVICE}" in got and -100 < rssi < 0, f"{took} ms, RSSI {rssi}")
+        self.check("finds the board", ok and f"service={SERVICE}" in got and (VIRTUAL or -100 < rssi < 0), f"{took} ms, RSSI {rssi}")
         seen = [got, *self.sightings(4)]
         self.check("decodes manufacturer and service data", any("company65535=0102" in s and f"data-{SIG.format(0x180F)}=57" in s for s in seen), seen[-1])
-        self.check("reports the board again", len(seen) == 5, f"{len(seen)} sightings")
+        if VIRTUAL:
+            print("skip checks of repeated sightings, silence and signal strength: btvirt reports no strength")
+        else:
+            self.check("reports the board again", len(seen) == 5, f"{len(seen)} sightings")
         self.board.send("advertise", manufacturer=[0xFFFF, "0304"], name="")
         end = time.monotonic() + 5
         while "company65535=0304" not in seen[-1] and time.monotonic() < end:
@@ -160,18 +166,20 @@ class Suite:
         self.board.send("advertise", on=False)
         time.sleep(1)
         self.sightings(4, 100)
-        self.fails("hears nothing once the board is quiet", ("sighting", 2000), "TimedOut", (2000, 2200))
+        VIRTUAL or self.fails("hears nothing once the board is quiet", ("sighting", 2000), "TimedOut", (2000, 2200))
         self.probe("stop_scan")
         self.board.send("advertise", name="Test board")
         self.expect("scans again at once", ("scan", SERVICE, 8, "-"), "scanning")
-        names = self.sightings(6)
-        self.check("sees the name from the scan response", any(f"name={b'Test board'.hex()}" in s for s in names))
+        name, end, seen = f"name={b'Test board'.hex()}", time.monotonic() + 12, ""
+        while name not in seen and time.monotonic() < end:
+            seen = self.probe("sighting", 1000)[2]
+        self.check("sees the name from the scan response", name in seen)
         self.probe("stop_scan")
         self.probe("scan", SERVICE, 8, -90)
-        self.check("sees the board through a signal filter", len(self.sightings(1)) == 1)
+        VIRTUAL or self.check("sees the board through a signal filter", len(self.sightings(1)) == 1)
         self.probe("stop_scan")
         self.probe("scan", SERVICE, 8, 0)
-        self.fails("drops sightings weaker than the filter allows", ("sighting", 2000), "TimedOut")
+        VIRTUAL or self.fails("drops sightings weaker than the filter allows", ("sighting", 2000), "TimedOut")
         self.probe("stop_scan")
         self.scan_ended("stops scanning")
 
@@ -304,6 +312,7 @@ class Suite:
         for name, words, error in (("timed-out", ("connect", 2000), "TimedOut"), ("cancelled", ("connect_cancel", 2000), "cancelled")):
             took, _, got = self.probe(*words)
             self.check(f"stops a {name} connection in time", error in got and 2000 <= took < 2300, f"{took} ms, {got}")
+            time.sleep(0.5)  # BlueZ can lose the race with a device that answers during the cancellation.
             self.board.send("advertise")
             time.sleep(4)
             self.check(f"a {name} connection does not complete later", not self.entry()[1].get("Connected") and not self.board.send("info")["connected"])
@@ -396,6 +405,54 @@ class Suite:
         self.connected()
         self.move(False)
 
+    def both_links(self):
+        """The board also has a Classic connection. Only the Low Energy one may ever drop."""
+        if not VIRTUAL:
+            raise RuntimeError("the ESP32-C6 has no Bluetooth Classic, so this needs tests/bluez/run.sh")
+        self.probe("disconnect", 10000)
+        self.remove()
+        self.board.set_classic(True)
+        classic = self.board.has_classic_link
+        self.discover()
+        self.bluez.call(self.adapter, "org.freedesktop.DBus.Properties", "Set", Variant("(ssv)", (ADAPTER, "Discoverable", Variant("b", True))))
+        self.board.connect_classic(self.bluez.objects()[self.adapter][ADAPTER]["Address"])
+        self.check("starts with only a Classic link", self.bluez.wait(lambda: self.entry()[1].get("Connected"), 5) and classic())
+        bearers = {name: item for name, item in self.bluez.objects()[self.entry()[0]].items() if "Bearer" in name}
+        stable = any("Connectable" in item for item in bearers.values())
+        print(f"note bearer interfaces: {', '.join(bearers) or 'none'}, {'usable' if stable else 'not usable'}")
+        if not stable:
+            # Before 5.88 the library cannot add a Low Energy link. It must fail and leave Classic alone.
+            took, ok, got = self.probe("connect", 3000)
+            # Without `Connected` the library cannot tell the links apart, so it joins and finds no services.
+            expected = "ProfileUnavailable" if any("Connected" in item for item in bearers.values()) else "TimedOut"
+            self.check("cannot connect over Low Energy as well", not ok and expected in got and took < 3600, f"{took} ms, {got}")
+            time.sleep(1)
+            self.check("no Low Energy link came up", not self.board.send("info")["connected"])
+            self.check("the Classic link stayed", classic())
+            self.board.set_classic(False)
+            self.remove()  # Until then BlueZ may pick Classic again.
+            return
+        took, ok, got = self.probe("connect", 30000)
+        self.check("connects over Low Energy as well", ok and self.board.send("info")["connected"], f"{took} ms, {got}")
+        self.expect("reads", ("read", TWIN, 5000), b"A".hex())
+        took, ok, got = self.probe("disconnect", 10000)
+        self.check("disconnects Low Energy", ok and not self.board.send("info")["connected"], f"{took} ms, {got}")
+        self.check("the Classic link stayed", classic())
+        self.board.send("advertise", on=False)
+        self.fails("gives up an attempt", ("connect", 2000), "TimedOut", (1900, 2600))
+        time.sleep(1)
+        self.check("the Classic link stayed again", classic())
+        self.board.set_classic(False)
+        self.board.send("advertise")
+        # BlueZ 5.88 goes on with the old attempt and refuses others until it ends.
+        start, got = time.monotonic(), ""
+        while got != "attached" and time.monotonic() < start + 60:
+            if not self.entry()[0]:
+                self.discover()
+            got = self.probe("connect", 20000)[2]
+            time.sleep(0.5)
+        self.check("connects again once BlueZ has given up", got == "attached", f"{time.monotonic() - start:.0f} s, {got}")
+
     def daemon_restart(self):
         """Stops the Bluetooth service for three seconds. Every device on this machine drops, so this
         runs only when named. It asks for administrator rights, then reconnects the other devices."""
@@ -404,7 +461,8 @@ class Suite:
         self.probe("remember", VALUE)
         scanner = Probe(self.program, self.board.address)
         scanner("scan", SERVICE, 8, 0)  # Nothing is that close, so this only waits.
-        restart = subprocess.Popen(["pkexec", "sh", "-c", "read go; systemctl stop bluetooth; sleep 3; systemctl start bluetooth"], stdin=subprocess.PIPE, text=True)
+        command = os.environ.get("BLE_RESTART", "systemctl stop bluetooth; sleep 3; systemctl start bluetooth")
+        restart = subprocess.Popen([*([] if VIRTUAL else ["pkexec"]), "sh", "-c", "read go; " + command], stdin=subprocess.PIPE, text=True)
         self.probe.begin("next", NOTIFY, 80000)
         scanner.begin("sighting", 80000)
         time.sleep(0.5)
@@ -444,13 +502,39 @@ class Suite:
         self.check("leaves other connections alone", self.others <= self.other_connections(), f"{len(self.others)} others")
 
 
+def open_board():
+    if not VIRTUAL:
+        return Board()
+    if "DBUS_SYSTEM_BUS_ADDRESS" not in os.environ:
+        sys.exit("BLE_BOARD=virtual takes over a Bluetooth controller. Use tests/bluez/run.sh.")
+    from virtual_board import VirtualBoard
+    bluez = Bluez()
+
+    def adapters():
+        try:
+            return sorted(path for path, item in bluez.objects().items() if ADAPTER in item)
+        except BluezError:
+            return []  # BlueZ is still starting.
+
+    def power(path, on):
+        bluez.call(path, "org.freedesktop.DBus.Properties", "Set", Variant("(ssv)", (ADAPTER, "Powered", Variant("b", on))))
+
+    bluez.wait(lambda: len(adapters()) == 2, 20)
+    own, peer = adapters()
+    power(peer, False)  # The peripheral can only take a controller that is off.
+    board = VirtualBoard(int(peer.removeprefix("/org/bluez/hci")))
+    bluez.wait(lambda: adapters() == [own], 5)
+    power(own, True)
+    return board
+
+
 STEPS = ["scanning", "reading", "writing", "descriptors", "failures", "streams", "link_loss", "connecting", "leaving", "small_packets", "changed_services", "random_address"]
 
 
 def main():
     start = time.monotonic()
     chosen = sys.argv[2:] or STEPS
-    with Board() as board:
+    with open_board() as board:
         board.reset()
         suite = Suite(sys.argv[1], board)
         try:

@@ -109,10 +109,10 @@ blood run --dev follow.main -- C0:00:00:00:00:01   # connect, print battery chan
 
 ## Develop
 
-`tools/check.sh` runs every check that needs no Bluetooth hardware. [AGENTS.md](AGENTS.md) has the repository rules, [DESIGN.md](DESIGN.md) explains the architecture, and [hardware testing](docs/hardware-testing.md) covers real devices.
+`tools/check.sh` runs every check that needs no Bluetooth hardware. [AGENTS.md](AGENTS.md) has the repository rules, [DESIGN.md](DESIGN.md) explains the architecture, and [hardware testing](docs/hardware-testing.md) covers real devices. [`tests/bluez`](tests/bluez/README.md) runs the hardware suite against other BlueZ versions on a throwaway virtual machine.
 
 ## License
 
 [MIT](LICENSE). `ble.bluez` links dynamically to the system's libsystemd, which is LGPL-2.1-or-later. This repository contains no third-party code.
 
-The tests of `ble.bluez` use [`verify`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/verify) from the Blood repository, which is MIT licensed (Copyright (c) 2026 Anomaly). `package.lock` pins it. Programs that add these packages from Git do not download it. The hardware tests run [MicroPython](https://micropython.org/) (MIT) on the board and use pyserial (BSD-3-Clause). Neither is included here.
+The tests of `ble.bluez` use [`verify`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/verify) from the Blood repository, which is MIT licensed (Copyright (c) 2026 Anomaly). `package.lock` pins it. Programs that add these packages from Git do not download it. The hardware tests run [MicroPython](https://micropython.org/) (MIT) on the board and use pyserial (BSD-3-Clause). The [tests with a virtual radio](tests/bluez/README.md) use [Bumble](https://github.com/google/bumble) (Apache-2.0) and BlueZ's `btvirt` (GPL-2.0-or-later) as separate programs. None of these is included here.

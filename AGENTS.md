@@ -29,8 +29,9 @@ Write everything here from the Bluetooth specifications and the BlueZ, systemd a
 ## Hardware and privacy
 
 - Follow [docs/hardware-testing.md](docs/hardware-testing.md). Never pair, unpair, disconnect, reset or write to a device without the owner's permission for that action.
+- Run `tests/bluez/run.sh` only on a throwaway virtual machine. It takes over the machine's Bluetooth.
 - Never commit real addresses, device names, serial numbers or captures. Use `C0:00:00:00:00:01` in examples.
-- Say which of these a result comes from: unit tests, the simulator, the fake BlueZ, or real hardware. Simulated results do not prove hardware behavior.
+- Say which of these a result comes from: unit tests, the simulator, the fake BlueZ, the real BlueZ with a virtual radio, or real hardware. Simulated results do not prove hardware behavior.
 
 ## Blood conventions
 

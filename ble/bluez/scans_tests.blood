@@ -43,6 +43,12 @@ test "changes build on what is known" {
     assert later.rssi == .None
 }
 
+test "a device in range can have an unknown signal strength" {
+    let known: Vec<Object> = []
+    let .Seen(seen) = observe(mut known, .InterfacesAdded(near([rssi(127)])), HCI) else { assert false; return }
+    assert seen.rssi == .None
+}
+
 test "a removed device is forgotten until it returns" {
     let known: Vec<Object> = []
     let _ = observe(mut known, .InterfacesAdded(near([rssi(-40)])), HCI)

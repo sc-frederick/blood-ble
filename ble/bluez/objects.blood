@@ -132,12 +132,13 @@ priv fn parse_adapters(objects: [Object]) -> Vec<ble.Adapter> fails { ble.Error 
 /// The device's Low Energy state.
 ///
 /// `Device1.Connected` covers both transports. BlueZ exposes the per-transport interfaces only when
-/// they are enabled, so without them the transport of a live connection is unknown.
+/// they are enabled, so without them the transport of a live connection is unknown. BlueZ 5.85 lists
+/// them even if they are not enabled, but then without any property.
 priv fn parse_link(o: Object, device: Interface) -> ble.Link fails { ble.Error } {
-    if o.interface(BEARER_LE) is .Some(le) {
+    if o.interface(BEARER_LE) is .Some(le) && le.get("Connected").is_some() {
         return if le.flag("Connected", false)? { .LowEnergy } else { .Disconnected }
     }
-    if o.interface(BEARER_CLASSIC).is_some() || !device.flag("Connected", false)? { return .Disconnected }
+    if is_classic_only(o) || !device.flag("Connected", false)? { return .Disconnected }
     // Random addresses exist only in Low Energy.
     if device.text("AddressType")? == Option.Some("random") { .LowEnergy } else { .Unspecified }
 }
@@ -191,7 +192,8 @@ priv fn parse_advertisement(o: Object) -> Option<ble.Advertisement> fails { ble.
         // `Alias` is never missing. BlueZ makes one up from the address, which would hide that the
         // device sent no name.
         name: i.text("Name")?
-        rssi: i.signed("RSSI")?
+        // The Bluetooth specification uses 127 for a strength the radio could not measure.
+        rssi: i.signed("RSSI")?.filter { strength => strength != 127 }
         tx_power: i.signed("TxPower")?
         services: parse_uuids(i)?
         manufacturer_data: move manufacturer_data
@@ -201,10 +203,14 @@ priv fn parse_advertisement(o: Object) -> Option<ble.Advertisement> fails { ble.
 
 /// The interface that connects `device`.
 ///
-/// `Device1` picks a transport itself on dual-mode devices, so prefer the Low Energy one if BlueZ
-/// exposes it.
+/// `Device1` picks a transport itself on dual-mode devices, so prefer the Low Energy one if it works.
+/// BlueZ 5.84 to 5.87 can show it as an experimental feature, and `Connect` never answers there in 5.85.
+/// `Connectable` came with 5.88, where the interface is no longer experimental.
 priv fn link_interface(objects: [Object], device: str) -> str {
-    for o in objects { if o.path == device && o.interface(BEARER_LE).is_some() { return BEARER_LE } }
+    for o in objects {
+        if o.path != device || o.interface(BEARER_LE).is_none() { continue }
+        for i in o.interfaces { if i.name != DEVICE && i.get("Connectable").is_some() { return BEARER_LE } }
+    }
     DEVICE
 }
 
