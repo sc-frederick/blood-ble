@@ -455,6 +455,15 @@ pub fn main() -> u8 {
                     "flood" => probe_flood()?
                     "rule_limit" => probe_rule_limit()?
                     "bus_restart" => probe_bus_restart()?
+                    "scan" => probe_scan()?
+                    "scan_all" => probe_scan_all()?
+                    "scan_fail" => probe_scan_fail()?
+                    "scan_wait" => probe_scan_wait()?
+                    "connect" => probe_connect()?
+                    "connect_fail" => probe_connect_fail(false)?
+                    "connect_cancel" => probe_connect_fail(true)?
+                    "connect_shared" => probe_connect_shared()?
+                    "descriptors" => probe_descriptors()?
                     "stream" => probe_stream(false)?
                     "stream_churn" => probe_stream(true)?
                     _ => 2

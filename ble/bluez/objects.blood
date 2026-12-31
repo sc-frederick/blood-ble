@@ -9,6 +9,7 @@ priv const BEARER_LE: str = "org.bluez.Bearer.LE1"
 priv const BEARER_CLASSIC: str = "org.bluez.Bearer.BREDR1"
 priv const GATT_SERVICE: str = "org.bluez.GattService1"
 priv const GATT_CHARACTERISTIC: str = "org.bluez.GattCharacteristic1"
+priv const GATT_DESCRIPTOR: str = "org.bluez.GattDescriptor1"
 
 /// A property value, already copied out of its message. Only the types BlueZ uses for the properties this package reads are decoded.
 @derive(Eq, Show)
@@ -16,12 +17,18 @@ priv enum Value {
     Flag(bool)
     /// Any unsigned integer type.
     Number(u64)
+    /// A signed 16-bit integer, such as a signal strength.
+    Signed(i64)
     /// A string, object path or signature.
     Text(str)
     /// An array of strings or object paths.
     Texts(Vec<str>)
     /// An array of bytes.
     Bytes(Vec<u8>)
+    /// Bytes by company id.
+    ByCompany(Vec<(u16, Vec<u8>)>)
+    /// Bytes by service UUID.
+    ByUuid(Vec<(str, Vec<u8>)>)
     /// A type this package skips, with its D-Bus signature.
     Skipped(str)
 }
@@ -84,12 +91,27 @@ priv fn Interface.texts(i: Interface, name: str) -> Vec<str> fails { ble.Error }
     }
 }
 
+/// The signed property `name`, or `.None` if it is absent.
+priv fn Interface.signed(i: Interface, name: str) -> Option<i64> fails { ble.Error } {
+    let .Some(value) = i.get(name) else { return .None }
+    match value {
+        .Signed(n) => .Some(n)
+        _ => fail wrong_type(i.name, name)
+    }
+}
+
 priv fn wrong_type(interface: str, property: str) -> ble.Error {
     .Malformed { detail: "$interface.$property has an unexpected D-Bus type" }
 }
 
 priv fn parse_uuid(text: str) -> std.Uuid fails { ble.Error } {
     std.Uuid.parse(text) catch { std.Malformed { .. } => fail .Malformed { detail: "invalid UUID '$text'" } }
+}
+
+priv fn parse_uuids(device: Interface) -> Vec<std.Uuid> fails { ble.Error } {
+    let out: Vec<std.Uuid> = []
+    for text in device.texts("UUIDs")? { out.push(parse_uuid(text)?) }
+    out
 }
 
 priv fn parse_adapters(objects: [Object]) -> Vec<ble.Adapter> fails { ble.Error } {
@@ -125,9 +147,8 @@ priv fn parse_devices(objects: [Object]) -> Vec<ble.Device> fails { ble.Error } 
     let out: Vec<ble.Device> = []
     for o in objects {
         let .Some(i) = o.interface(DEVICE) else { continue }
-        if o.interface(BEARER_CLASSIC).is_some() && o.interface(BEARER_LE).is_none() { continue }
-        let services: Vec<std.Uuid> = []
-        for text in i.texts("UUIDs")? { services.push(parse_uuid(text)?) }
+        if is_classic_only(o) { continue }
+        let services = parse_uuids(i)?
         out.push(ble.Device {
             id: ble.DeviceId.from_raw(o.path)
             adapter: ble.AdapterId.from_raw(i.require_text("Adapter")?)
@@ -139,6 +160,57 @@ priv fn parse_devices(objects: [Object]) -> Vec<ble.Device> fails { ble.Error } 
         })
     }
     out
+}
+
+/// Keeps the parts of `o` a scan uses, or `.None` if it is not a device of `adapter`.
+priv fn device_object(o: Object, adapter: str) -> Option<Object> {
+    if !o.path.starts_with("$adapter/") || o.interface(DEVICE).is_none() { return .None }
+    .Some(Object { path: o.path.clone(), interfaces: [i.clone() for i in o.interfaces if i.name == DEVICE || i.name == BEARER_LE || i.name == BEARER_CLASSIC] })
+}
+
+priv fn has_signal_strength(device: Object) -> bool {
+    if device.interface(DEVICE) is .Some(i) { i.get("RSSI").is_some() } else { false }
+}
+
+priv fn parse_advertisement(o: Object) -> Option<ble.Advertisement> fails { ble.Error } {
+    let .Some(i) = o.interface(DEVICE) else { return .None }
+    let manufacturer_data: Vec<ble.ManufacturerData> = match i.get("ManufacturerData") {
+        .Some(.ByCompany(items)) => [ble.ManufacturerData { company, data: data.clone() } for (company, data) in items]
+        .None => []
+        _ => fail wrong_type(i.name, "ManufacturerData")
+    }
+    let service_data: Vec<ble.ServiceData> = []
+    match i.get("ServiceData") {
+        .Some(.ByUuid(items)) => for (uuid, data) in items { service_data.push(ble.ServiceData { service: parse_uuid(uuid)?, data: data.clone() }) }
+        .None => {}
+        _ => fail wrong_type(i.name, "ServiceData")
+    }
+    .Some(ble.Advertisement {
+        device: ble.DeviceId.from_raw(o.path)
+        address: i.require_text("Address")?
+        // `Alias` is never missing. BlueZ makes one up from the address, which would hide that the
+        // device sent no name.
+        name: i.text("Name")?
+        rssi: i.signed("RSSI")?
+        tx_power: i.signed("TxPower")?
+        services: parse_uuids(i)?
+        manufacturer_data: move manufacturer_data
+        service_data: move service_data
+    })
+}
+
+/// The interface that connects and disconnects `device`.
+///
+/// `Device1` picks a transport itself on dual-mode devices, so prefer the Low Energy one if BlueZ
+/// exposes it.
+priv fn link_interface(objects: [Object], device: str) -> str {
+    for o in objects { if o.path == device && o.interface(BEARER_LE).is_some() { return BEARER_LE } }
+    DEVICE
+}
+
+/// Reports whether BlueZ shows only a Classic interface for this device.
+priv fn is_classic_only(device: Object) -> bool {
+    device.interface(BEARER_CLASSIC).is_some() && device.interface(BEARER_LE).is_none()
 }
 
 /// Whether a device can be used now.
@@ -177,13 +249,17 @@ priv fn parse_properties(c: Interface) -> ble.Properties fails { ble.Error } {
 /// The path and write constraints for one characteristic index.
 priv struct Target { path: str, properties: ble.Properties }
 
-/// A device's services and the target behind each characteristic index.
-priv struct Gatt { services: Vec<ble.Service>, targets: Vec<Target> }
+/// The path of one descriptor index and the characteristic index it belongs to.
+priv struct DescriptorTarget { path: str, characteristic: u64, uuid: std.Uuid }
+
+/// A device's services and the target behind each characteristic and descriptor index.
+priv struct Gatt { services: Vec<ble.Service>, targets: Vec<Target>, descriptors: Vec<DescriptorTarget> }
 
 /// Reads the GATT tree of `device`, in object path order.
 priv fn parse_gatt(objects: [Object], device: str, session: ble.SessionId) -> Gatt fails { ble.Error } {
     let services: Vec<ble.Service> = []
     let targets: Vec<Target> = []
+    let descriptors: Vec<DescriptorTarget> = []
     let service_paths = child_paths(objects, GATT_SERVICE, "Device", device)?
     for service_at in service_paths {
         let .Some(s) = objects[service_at].interface(GATT_SERVICE) else { continue }
@@ -196,6 +272,10 @@ priv fn parse_gatt(objects: [Object], device: str, session: ble.SessionId) -> Ga
                 uuid: parse_uuid(c.require_text("UUID")?)?
                 properties: properties
             })
+            for d_at in child_paths(objects, GATT_DESCRIPTOR, "Characteristic", objects[at].path)? {
+                let .Some(d) = objects[d_at].interface(GATT_DESCRIPTOR) else { continue }
+                descriptors.push(DescriptorTarget { path: objects[d_at].path.clone(), characteristic: targets.len(), uuid: parse_uuid(d.require_text("UUID")?)? })
+            }
             targets.push(Target { path: objects[at].path.clone(), properties })
         }
         services.push(ble.Service {
@@ -204,7 +284,7 @@ priv fn parse_gatt(objects: [Object], device: str, session: ble.SessionId) -> Ga
             characteristics: move characteristics
         })
     }
-    Gatt { services: move services, targets: move targets }
+    Gatt { services: move services, targets: move targets, descriptors: move descriptors }
 }
 
 /// Positions of the objects with `interface` whose `parent` property is `path`, sorted by path.
@@ -219,10 +299,21 @@ priv fn child_paths(objects: [Object], interface: str, parent: str, path: str) -
     found
 }
 
+/// Explains a failed `Connect`, which BlueZ reports with errors that mean something else elsewhere.
+priv fn connect_error(error: ble.Error) -> ble.Error {
+    match error {
+        .Backend { code: "org.bluez.Error.Failed" | "org.bluez.Error.ConnectionAttemptFailed", detail } => .ConnectFailed { detail: detail.clone() }
+        // BlueZ forgets a device it found some time after the scan ends.
+        .StaleHandle => .DeviceNotFound
+        _ => error.clone()
+    }
+}
+
 /// Maps a D-Bus error reply to a `ble.Error`.
 priv fn map_error(name: str, detail: str) -> ble.Error {
     match name {
         "org.bluez.Error.NotConnected" => .NotConnected
+        "org.bluez.Error.NotReady" => .NotReady { detail: detail.clone() }
         "org.bluez.Error.InvalidValueLength" => .InvalidValueLength
         "org.bluez.Error.InProgress" => .Busy
         "org.bluez.Error.NotSupported" => .Unsupported { detail: detail.clone() }

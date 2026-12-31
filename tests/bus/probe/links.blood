@@ -1,0 +1,174 @@
+/// Probes for scanning, connecting and descriptors.
+namespace bus_probe
+
+priv const SOON: std.time.Duration = std.time.seconds(5)
+
+priv fn error_name(error: ble.Error) -> str {
+    match error {
+        .TimedOut => "TimedOut"
+        .Cancelled => "Cancelled"
+        .Busy => "Busy"
+        .StaleHandle => "StaleHandle"
+        .DeviceNotFound => "DeviceNotFound"
+        .NotConnected => "NotConnected"
+        .Overflow { lost } => "Overflow $lost"
+        .NotReady { .. } => "NotReady"
+        .ConnectFailed { .. } => "ConnectFailed"
+        .Unavailable { .. } => "Unavailable"
+        _ => "$error"
+    }
+}
+
+/// One line for each sighting: the address's last byte, name, strength, power and data.
+priv fn describe(seen: ble.Advertisement) -> str {
+    let parts: Vec<str> = [seen.address[15..17].clone(), seen.name.clone() ?? "-", if seen.rssi is .Some(n) { "$n" } else { "-" }]
+    if seen.tx_power is .Some(n) { parts.push("tx$n") }
+    for m in seen.manufacturer_data { parts.push("m${m.company}=${std.text.join(["$b" for b in m.data], ".")}") }
+    for s in seen.service_data { parts.push("s${ble.short_uuid(s.service) ?? 0}=${std.text.join(["$b" for b in s.data], ".")}") }
+    std.text.join(parts, " ")
+}
+
+/// Prints sightings until `quiet` passes without one or the scan ends.
+priv fn print_sightings(scan: ble.ScanId, quiet: std.time.Duration) needs { ble.Central, std.sys.Stdio } fails { std.sys.IoError } {
+    while true {
+        match try ble.Central.next_sighting(scan, quiet) {
+            .Ok(seen) => std.sys.Stdio.write_out("${describe(seen)}\n")?
+            .Err(.Overflow { lost }) => std.sys.Stdio.write_out("lost $lost\n")?
+            .Err(error) => { std.sys.Stdio.write_out("then: ${error_name(error)}\n")?; return }
+        }
+    }
+}
+
+priv fn scan_result(filter: ble.ScanFilter, timeout: std.time.Duration) -> str needs { ble.Central } {
+    match try ble.Central.start_scan(filter, 8, timeout) {
+        .Ok(scan) => { ble.Central.stop_scan(scan); "started" }
+        .Err(error) => error_name(error)
+    }
+}
+
+/// Follows one scan, then starts another right after closing it.
+priv fn probe_scan() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let filter = ble.ScanFilter { services: [ble.uuid16(0x180f)], min_rssi: .Some(-70) }
+    {
+        let scan = ble.scan(filter, 8, SOON)?
+        defer scan.close()
+        std.sys.Stdio.write_out("second: ${scan_result(filter, SOON)}\n")?
+        print_sightings(scan.id(), std.time.millis(500))?
+    }
+    std.sys.Stdio.write_out("again: ${scan_result(filter, SOON)}\n")?
+    let _ = ble.Central.adapters()?
+    // Another scan waits until BlueZ has stopped the previous one, so nothing is left by now.
+    std.sys.Stdio.write_out("again: ${scan_result(ble.ScanFilter {}, SOON)}\n")?
+    0
+}
+
+/// Lets a scan outlive a full buffer, then follows it to its end.
+priv fn probe_scan_all() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    let scan = ble.scan(ble.ScanFilter {}, 2, SOON)?
+    defer scan.close()
+    std.sys.Clock.sleep(std.time.millis(300))
+    print_sightings(scan.id(), std.time.millis(700))?
+    0
+}
+
+/// Tries to start scans that BlueZ refuses or answers too late.
+priv fn probe_scan_fail() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("first: ${scan_result(ble.ScanFilter {}, std.time.millis(200))}\n")?
+    std.sys.Stdio.write_out("second: ${scan_result(ble.ScanFilter {}, SOON)}\n")?
+    let missing = ble.ScanFilter { adapter: .Some(ble.AdapterId.from_raw("/org/bluez/hci9")) }
+    std.sys.Stdio.write_out("missing: ${scan_result(missing, SOON)}\n")?
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Closing a scan wakes a task that waits on it, and so does cancelling the task.
+priv fn probe_scan_wait() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let id = ble.Central.start_scan(ble.ScanFilter { min_rssi: .Some(0) }, 2, SOON)?
+    let cancelled = try { with_timeout(std.time.millis(100)) { let _ = ble.Central.next_sighting(id, SOON)? }; false } catch {
+        std.tasks.Timeout { .. } => true
+        ble.Error.Cancelled => true
+        _ => ?
+    }
+    let closed = scope {
+        let waiting = fork { try ble.Central.next_sighting(id, SOON) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        ble.Central.stop_scan(id)
+        let result = waiting.join_ok()
+        result is .Err(.StaleHandle)
+    }
+    std.sys.Stdio.write_out("cancelled: $cancelled, closed: $closed\n")?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let _ = ble.Central.adapters()?
+    0
+}
+
+priv fn scripted_device() -> ble.DeviceId needs { ble.Central } fails { ble.Error } { ble.Central.devices()?[0].id.clone() }
+
+/// Connects, reads, disconnects, then connects again.
+priv fn probe_connect() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    for _ in 0..2 {
+        let session = ble.connect(device, SOON)?
+        defer session.close()
+        let id = first_characteristic(session)?
+        std.sys.Stdio.write_out("read: ${outcome(session, id)}\n")?
+        ble.disconnect(device, SOON)?
+        std.sys.Stdio.write_out("attached: ${session.is_attached()}, read: ${outcome(session, id)}\n")?
+    }
+    if (try ble.disconnect(device, SOON)) is .Err(error) { std.sys.Stdio.write_out("disconnect: ${error_name(error)}\n")? }
+    if (try ble.disconnect(ble.DeviceId.from_raw("/org/bluez/hci0/dev_none"), SOON)) is .Err(error) { std.sys.Stdio.write_out("unknown: ${error_name(error)}\n")? }
+    0
+}
+
+/// Connects where that fails, then lets the fake report whether a connection is left.
+priv fn probe_connect_fail(cancel: bool) -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let result = if cancel {
+        scope {
+            let waiting = fork { let done: Option<()> = try { with_timeout(std.time.millis(300)) { let _ = ble.Central.connect(device, SOON)? } }; done.is_some() }
+            std.sys.Clock.sleep(std.time.millis(100))
+            // A second attempt fails and leaves the first alone.
+            let second = if (try ble.Central.connect(device, SOON)) is .Err(error) { error_name(error) } else { "connected" }
+            let first = if !waiting.join_ok() { "stopped" } else { "connected" }
+            "$first, second: $second"
+        }
+    } else {
+        match try ble.Central.connect(device, std.time.millis(400)) { .Ok(_) => "connected", .Err(error) => error_name(error) }
+    }
+    std.sys.Stdio.write_out("connect: $result\n")?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Joins with one session, then fails to connect with another. The first must survive.
+priv fn probe_connect_shared() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let first = ble.connect(device, SOON)?
+    defer first.close()
+    let second = ble.connect(device, SOON)?
+    second.close()
+    std.sys.Stdio.write_out("attached: ${first.is_attached()}\n")?
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Reads and writes descriptors, each through its own characteristic.
+priv fn probe_descriptors() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let session = ble.attach(scripted_device()?, SOON)?
+    defer session.close()
+    let characteristics = session.services()?[0].characteristics
+    for c in characteristics {
+        for d in session.descriptors(c.id)? {
+            let value = session.read_descriptor(d.id, SOON)?
+            std.sys.Stdio.write_out("${ble.short_uuid(d.uuid) ?? 0}: ${std.text.join(["$b" for b in value], ",")}\n")?
+        }
+    }
+    let first = session.descriptors(characteristics[0].id)?[0].id
+    session.write_descriptor(first, [7, 8], SOON)?
+    std.sys.Stdio.write_out("now: ${session.read_descriptor(first, SOON)?[1]}\n")?
+    let long = Vec.filled<u8>(513, 0)
+    std.sys.Stdio.write_out("long: ${(try session.write_descriptor(first, long, SOON)) is .Err(.InvalidValueLength)}\n")?
+    0
+}

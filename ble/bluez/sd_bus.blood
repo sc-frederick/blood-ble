@@ -36,6 +36,8 @@ pub shareable extern service Sys {
     priv fn append_text(m: RawMessage, kind: u8, text: std.ffi.CStr) -> i32 = "sd_bus_message_append_basic"
     // Blood passes a byte slice as (pointer, size_t). sd-bus copies it before returning.
     priv fn append_array(m: RawMessage, kind: u8, value: [u8]) -> i32 = "sd_bus_message_append_array"
+    // sd-bus reads as many bytes as `kind` has, which is the low part on little-endian targets.
+    priv fn append_int(m: RawMessage, kind: u8, mut value: i32) -> i32 = "sd_bus_message_append_basic"
     priv fn open_container(m: RawMessage, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_open_container"
     priv fn close_container(m: RawMessage) -> i32 = "sd_bus_message_close_container"
 
@@ -150,8 +152,12 @@ priv fn Bus.send(bus: Bus, move call: Message) -> u64 needs { Sys } fails { ble.
 priv enum Request {
     /// Every object BlueZ exposes. Answered with `Answer.Objects`.
     FetchObjects
-    /// A characteristic's value from the peripheral. Answered with `Answer.Bytes`.
-    Read { path: str }
+    /// The value of a characteristic or descriptor. Answered with `Answer.Bytes`.
+    Read { path: str, interface: str }
+    /// A method without arguments. Answered with `Answer.Done`.
+    Invoke { path: str, interface: str, method: str }
+    /// The kinds of devices a scan on `adapter` needs to hear about. Answered with `Answer.Done`.
+    SetFilter { adapter: str, services: Vec<std.Uuid>, min_rssi: Option<i64> }
     /// Notifications or indications from a characteristic. Answered with `Answer.Done`.
     StartNotify { path: str }
     /// Delivery of signals that match `rule`. Answered with `Answer.Done`.
@@ -235,12 +241,16 @@ priv fn Message.read_answer(m: Message, expect: Expect) -> Answer needs { Sys } 
     }
 }
 
-/// Decodes the signals [[watch_rules]] asks for. Others give `.None`.
+/// Decodes the signals this package asks for. Others give `.None`.
 priv fn Message.read_signal(m: Message) -> Option<Signal> needs { Sys } fails { ble.Error } {
     if Sys.is_signal(m.raw, c"org.freedesktop.DBus.Properties", c"PropertiesChanged") > 0 {
         let interface = m.text('s')?
         let changed = m.read_properties()?
         return .Some(.PropertiesChanged { path: copy_text(Sys.path(m.raw))?, interface, changed, invalidated: m.read_texts('s')? })
+    }
+    if Sys.is_signal(m.raw, c"org.freedesktop.DBus.ObjectManager", c"InterfacesAdded") > 0 {
+        let path = m.text('o')?
+        return .Some(.InterfacesAdded(Object { path, interfaces: m.read_interfaces()? }))
     }
     if Sys.is_signal(m.raw, c"org.freedesktop.DBus.ObjectManager", c"InterfacesRemoved") > 0 {
         let path = m.text('o')?
@@ -307,19 +317,25 @@ priv fn Message.read_objects(m: Message) -> Vec<Object> needs { Sys } fails { bl
     if !m.enter('a', c"{oa{sa{sv}}}")? { fail .Malformed { detail: "GetManagedObjects reply is empty" } }
     while m.enter('e', c"oa{sa{sv}}")? {
         let path = m.text('o')?
-        let interfaces: Vec<Interface> = []
-        let _ = m.enter('a', c"{sa{sv}}")?
-        while m.enter('e', c"sa{sv}")? {
-            let name = m.text('s')?
-            interfaces.push(Interface { name: move name, properties: m.read_properties()? })
-            m.exit()?
-        }
-        m.exit()?
+        let interfaces = m.read_interfaces()?
         m.exit()?
         objects.push(Object { path: move path, interfaces: move interfaces })
     }
     m.exit()?
     objects
+}
+
+/// Reads one `a{sa{sv}}`.
+priv fn Message.read_interfaces(m: Message) -> Vec<Interface> needs { Sys } fails { ble.Error } {
+    let interfaces: Vec<Interface> = []
+    let _ = m.enter('a', c"{sa{sv}}")?
+    while m.enter('e', c"sa{sv}")? {
+        let name = m.text('s')?
+        interfaces.push(Interface { name: move name, properties: m.read_properties()? })
+        m.exit()?
+    }
+    m.exit()?
+    interfaces
 }
 
 /// Reads one `a{sv}`.
@@ -342,7 +358,7 @@ priv fn Message.read_variant(m: Message) -> Value needs { Sys } fails { ble.Erro
     if kind != 'v' { fail .Malformed { detail: "D-Bus property is not a variant" } }
     let signature = copy_text(contents)?
     match signature {
-        "b" | "y" | "q" | "u" | "t" | "s" | "o" | "g" | "as" | "ao" | "ay" => {
+        "b" | "y" | "q" | "u" | "t" | "n" | "s" | "o" | "g" | "as" | "ao" | "ay" | "a{qv}" | "a{sv}" => {
             provide { std.mem.Arena } { let _ = m.enter('v', c_text(signature)?)? }
             let value = m.read_value(signature)?
             m.exit()?
@@ -358,10 +374,55 @@ priv fn Message.read_variant(m: Message) -> Value needs { Sys } fails { ble.Erro
 priv fn Message.read_value(m: Message, signature: str) -> Value needs { Sys } fails { ble.Error } {
     let kind = signature.byte(0)
     if signature == "ay" { return .Bytes(m.read_bytes()?) }
+    if signature == "a{qv}" { return .ByCompany(m.read_by_company()?) }
+    if signature == "a{sv}" { return .ByUuid(m.read_by_uuid()?) }
     if kind == 'a' { return .Texts(m.read_texts(signature.byte(1))?) }
     if kind == 's' || kind == 'o' || kind == 'g' { return .Text(m.text(kind)?) }
     let .Some(word) = m.word(kind)? else { fail .Malformed { detail: "D-Bus property has no value" } }
-    if kind == 'b' { .Flag(word != 0) } else { .Number(word) }
+    if kind == 'b' { return .Flag(word != 0) }
+    if kind == 'n' { return .Signed(if word >= 32768 { word.to_i64() - 65536 } else { word.to_i64() }) }
+    .Number(word)
+}
+
+/// Reads `ManufacturerData`. Entries that are not bytes are left out.
+priv fn Message.read_by_company(m: Message) -> Vec<(u16, Vec<u8>)> needs { Sys } fails { ble.Error } {
+    let out: Vec<(u16, Vec<u8>)> = []
+    let _ = m.enter('a', c"{qv}")?
+    while m.enter('e', c"qv")? {
+        let .Some(company) = m.word('q')? else { fail .Malformed { detail: "manufacturer data has no company" } }
+        if m.read_byte_variant()? is .Some(data) { out.push((company.to_u16(), data)) }
+        m.exit()?
+    }
+    m.exit()?
+    out
+}
+
+/// Reads `ServiceData`. Entries that are not bytes are left out.
+priv fn Message.read_by_uuid(m: Message) -> Vec<(str, Vec<u8>)> needs { Sys } fails { ble.Error } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let _ = m.enter('a', c"{sv}")?
+    while m.enter('e', c"sv")? {
+        let uuid = m.text('s')?
+        if m.read_byte_variant()? is .Some(data) { out.push((uuid, data)) }
+        m.exit()?
+    }
+    m.exit()?
+    out
+}
+
+/// Reads a variant that should hold `ay`. It does not decode other types, so nesting has a limit.
+priv fn Message.read_byte_variant(m: Message) -> Option<Vec<u8>> needs { Sys } fails { ble.Error } {
+    let kind: u8 = 0
+    let contents: u64 = 0
+    check(Sys.peek(m.raw, mut kind, mut contents), "decoding advertised data")?
+    if kind != 'v' || copy_text(contents)? != "ay" {
+        check(Sys.skip(m.raw, c"v"), "skipping advertised data")?
+        return .None
+    }
+    let _ = m.enter('v', c"ay")?
+    let data = m.read_bytes()?
+    m.exit()?
+    .Some(data)
 }
 
 /// Sends `request` without waiting. [[poll_bus]] returns its reply under the returned cookie.
@@ -371,17 +432,76 @@ priv fn send_request(bus: Bus, request: Request) -> Awaited needs { Sys } fails 
             let call = bus.new_call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?
             Awaited { cookie: bus.send(move call)?, expect: .Objects }
         }
-        .Read { path } => Awaited { cookie: bus.send(bus.new_read_call(path)?)?, expect: .Bytes }
+        .Read { path, interface } => Awaited { cookie: bus.send(bus.new_read_call(path, interface)?)?, expect: .Bytes }
+        .Invoke { path, interface, method } => Awaited { cookie: bus.send(bus.new_call(BLUEZ, path, interface, method)?)?, expect: .Nothing }
+        .SetFilter { adapter, services, min_rssi } => Awaited { cookie: bus.send(bus.new_filter_call(adapter, services, min_rssi)?)?, expect: .Nothing }
         .StartNotify { path } => Awaited { cookie: bus.send(bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "StartNotify")?)?, expect: .Nothing }
         .AddMatch { rule } => Awaited { cookie: bus.send(bus.new_match_call("AddMatch", rule)?)?, expect: .Nothing }
     }
 }
 
-priv fn Bus.new_read_call(bus: Bus, path: str) -> Message needs { Sys } fails { ble.Error } {
-    let call = bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "ReadValue")?
+/// Builds SetDiscoveryFilter(a{sv}).
+///
+/// `DuplicateData` makes BlueZ announce every advertisement with data. Without it, a sensor that
+/// keeps broadcasting the same reading would be reported once.
+priv fn Bus.new_filter_call(bus: Bus, adapter: str, services: Vec<std.Uuid>, min_rssi: Option<i64>) -> Message needs { Sys } fails { ble.Error } {
+    let call = bus.new_call(BLUEZ, adapter, ADAPTER, "SetDiscoveryFilter")?
+    errdefer Message.release(move call)
+    let doing = "adding the discovery filter"
+    check(Sys.open_container(call.raw, 'a', c"{sv}"), doing)?
+    call.open_option(c"Transport", c"s")?
+    check(Sys.append_text(call.raw, 's', c"le"), doing)?
+    call.close_option()?
+    call.open_option(c"DuplicateData", c"b")?
+    let on: i32 = 1
+    check(Sys.append_int(call.raw, 'b', mut on), doing)?
+    call.close_option()?
+    if !services.is_empty() {
+        call.open_option(c"UUIDs", c"as")?
+        check(Sys.open_container(call.raw, 'a', c"s"), doing)?
+        provide { std.mem.Arena } { for uuid in services { check(Sys.append_text(call.raw, 's', c_text("$uuid")?), doing)? } }
+        check(Sys.close_container(call.raw), doing)?
+        call.close_option()?
+    }
+    if min_rssi is .Some(least) {
+        call.open_option(c"RSSI", c"n")?
+        // BlueZ rejects values outside this range. The scan checks the exact one itself.
+        let floor = std.num.max(-127i64, std.num.min(least, 20)).to_i32()
+        check(Sys.append_int(call.raw, 'n', mut floor), doing)?
+        call.close_option()?
+    }
+    let _ = check(Sys.close_container(call.raw), doing)?
+    call
+}
+
+/// Opens one `{sv}` entry. Append its value, then call [[Message.close_option]].
+priv fn Message.open_option(m: Message, name: std.ffi.CStr, contents: std.ffi.CStr) needs { Sys } fails { ble.Error } {
+    check(Sys.open_container(m.raw, 'e', c"sv"), "opening an option")?
+    check(Sys.append_text(m.raw, 's', name), "naming an option")?
+    let _ = check(Sys.open_container(m.raw, 'v', contents), "opening an option's value")?
+}
+
+priv fn Message.close_option(m: Message) needs { Sys } fails { ble.Error } {
+    check(Sys.close_container(m.raw), "closing an option's value")?
+    let _ = check(Sys.close_container(m.raw), "closing an option")?
+}
+
+priv fn Bus.new_read_call(bus: Bus, path: str, interface: str) -> Message needs { Sys } fails { ble.Error } {
+    let call = bus.new_call(BLUEZ, path, interface, "ReadValue")?
     errdefer Message.release(move call)
     call.append_no_options()?
     call
+}
+
+/// Sends one WriteValue(ay, a{sv}) to a descriptor.
+priv fn send_descriptor_write(bus: Bus, path: str, value: [u8]) -> Awaited needs { Sys } fails { ble.Error } {
+    let call = bus.new_call(BLUEZ, path, GATT_DESCRIPTOR, "WriteValue")?
+    {
+        errdefer Message.release(move call)
+        check(Sys.append_array(call.raw, 'y', value), "adding the write value")?
+        call.append_no_options()?
+    }
+    Awaited { cookie: bus.send(move call)?, expect: .Nothing }
 }
 
 /// Sends one WriteValue(ay, a{sv}). Even a command needs a D-Bus reply, since BlueZ can reject it.
@@ -395,12 +515,9 @@ priv fn Bus.new_write_call(bus: Bus, path: str, value: [u8], mode: ble.WriteMode
     let kind = match mode { .WithResponse => c"request", .WithoutResponse => c"command" }
     check(Sys.append_array(call.raw, 'y', value), "adding the write value")?
     check(Sys.open_container(call.raw, 'a', c"{sv}"), "opening write options")?
-    check(Sys.open_container(call.raw, 'e', c"sv"), "opening the type option")?
-    check(Sys.append_text(call.raw, 's', c"type"), "adding the type key")?
-    check(Sys.open_container(call.raw, 'v', c"s"), "opening the type variant")?
+    call.open_option(c"type", c"s")?
     check(Sys.append_text(call.raw, 's', kind), "adding the write type")?
-    check(Sys.close_container(call.raw), "closing the type variant")?
-    check(Sys.close_container(call.raw), "closing the type option")?
+    call.close_option()?
     check(Sys.close_container(call.raw), "closing write options")?
     call
 }
@@ -410,6 +527,11 @@ priv fn send_remove_match(bus: Bus, rule: str) needs { Sys } fails { ble.Error }
     let call = bus.new_match_call("RemoveMatch", rule)?
     defer Message.release(move call)
     let _ = check(Sys.send_no_reply(bus.raw, call.raw, .None), "sending a D-Bus call")?
+}
+
+/// Calls a method without arguments. The caller chooses whether to await the reply.
+priv fn send_invoke(bus: Bus, path: str, interface: str, method: str) -> u64 needs { Sys } fails { ble.Error } {
+    bus.send(bus.new_call(BLUEZ, path, interface, method)?)?
 }
 
 /// Ends this connection's notification session for a characteristic. [[poll_bus]] returns the reply

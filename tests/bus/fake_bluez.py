@@ -25,6 +25,13 @@ XML = """<node>
   <arg type="a{sv}" direction="in"/><arg type="ay" direction="out"/></method>
   <method name="WriteValue"><arg type="ay" direction="in"/><arg type="a{sv}" direction="in"/></method>
   <method name="StartNotify"/><method name="StopNotify"/></interface>
+<interface name="org.bluez.GattDescriptor1"><method name="ReadValue">
+  <arg type="a{sv}" direction="in"/><arg type="ay" direction="out"/></method>
+  <method name="WriteValue"><arg type="ay" direction="in"/><arg type="a{sv}" direction="in"/></method></interface>
+<interface name="org.bluez.Device1"><method name="Connect"/><method name="Disconnect"/></interface>
+<interface name="org.bluez.Bearer.LE1"><method name="Connect"/><method name="Disconnect"/></interface>
+<interface name="org.bluez.Adapter1"><method name="SetDiscoveryFilter"><arg type="a{sv}" direction="in"/></method>
+  <method name="StartDiscovery"/><method name="StopDiscovery"/></interface>
 </node>"""
 values = [[1], [2], [3]] if "writes" in scenario else scenario.get("values", [[57]])
 connected = scenario.get("connected", True)
@@ -60,10 +67,43 @@ def objects():
             modes = [["write", "write-without-response"], ["write"], ["write-without-response"]]
             char["Flags"] = v("as", ["read", *modes[i]])
             char["MTU"] = v("q", 64)
+    if scenario.get("bearer"):
+        tree[DEVICE]["org.bluez.Bearer.LE1"] = {"Connected": v("b", connected)}
+    for i, value in enumerate(scenario.get("descriptors", [])):
+        # The last one belongs to the second characteristic.
+        parent = "char0003" if i and i + 1 == len(scenario["descriptors"]) else "char0002"
+        tree[f"{SERVICE}/{parent}/desc{i + 0x10:04x}"] = {"org.bluez.GattDescriptor1": {
+            "UUID": v("s", "00002901" + BASE), "Characteristic": v("o", f"{SERVICE}/{parent}")}}
+    for name in nearby:
+        tree[f"{ADAPTER}/dev_C0_00_00_00_00_{name}"] = nearby_object(name)
     return tree
 
 
+def nearby_object(name):
+    v = GLib.Variant
+    types = {"Name": "s", "RSSI": "n", "TxPower": "n", "UUIDs": "as", "Broken": "s"}
+    device = {"Adapter": v("o", ADAPTER), "Address": v("s", "C0:00:00:00:00:" + name), "Alias": v("s", "C0-00-00-00-00-" + name),
+              "Connected": v("b", False), "Paired": v("b", False)}
+    for key, value in nearby[name].items():
+        if key == "Broken":
+            device["RSSI"] = v("s", "strong")
+        elif key == "ManufacturerData":
+            # A value that is not bytes must be left out without losing the rest.
+            device[key] = v("a{qv}", {**{int(company): v("ay", data) for company, data in value.items()}, 1: v("s", "odd")})
+        elif key == "ServiceData":
+            device[key] = v("a{sv}", {uuid + BASE: v("ay", data) for uuid, data in value.items()})
+        elif key != "classic":
+            device[key] = v(types[key], [uuid + BASE for uuid in value] if key == "UUIDs" else value)
+    found = {"org.bluez.Device1": device}
+    if nearby[name].get("classic"):
+        found["org.bluez.Bearer.BREDR1"] = {"Connected": v("b", False)}
+    return found
+
+
 held = []
+# Devices that scan events have added, by the last byte of their address.
+nearby = {}
+scanners = set()
 # (client, path) pairs. As with BlueZ, a client can start each characteristic once, and link loss
 # does not end what it started.
 notifiers = set()
@@ -228,12 +268,152 @@ def write_value(path, args, call):
     call.return_value(None)
 
 
-def on_call(_bus, sender, path, _interface, method, args, call):
+def set_connected(value):
+    global connected, resolved
+    connected = value
+    changed("org.bluez.Bearer.LE1" if scenario.get("bearer") else "org.bluez.Device1", "Connected", value)
+    if value:
+        changed("org.bluez.Device1", "Connected", True)
+        resolved = False
+        GLib.timeout_add(50, resolve)
+    return False
+
+
+def on_link(sender, interface, method, call):
+    """Connects or disconnects the scripted device. `link` says how BlueZ behaves."""
+    global connected
+    how = scenario.get("link", {})
+    log.write(f"via={interface}\n")
+    if method == "Connect":
+        if how.get("error"):
+            call.return_dbus_error(how["error"], "scripted failure")
+        elif connected:
+            call.return_dbus_error("org.bluez.Error.AlreadyConnected", "already connected")
+        elif connecting:
+            call.return_dbus_error("org.bluez.Error.InProgress", "connecting")
+        else:
+            connecting.append(call)
+            if not how.get("hang"):
+                GLib.timeout_add(how.get("after_ms", 100), finish_connecting)
+        return
+    if connecting:
+        connecting.pop().return_dbus_error("org.bluez.Error.Failed", "cancelled")
+        call.return_value(None)
+    elif not connected:
+        call.return_dbus_error("org.bluez.Error.NotConnected", "not connected")
+    else:
+        connected = False
+        call.return_value(None)
+        # The announcement may follow the reply.
+        GLib.timeout_add(20, set_connected, False)
+
+
+connecting = []
+
+
+def finish_connecting():
+    if connecting:
+        call = connecting.pop()
+        if scenario["link"].get("never_resolves"):
+            global connected, resolved
+            connected, resolved = True, False
+            changed("org.bluez.Device1", "Connected", True)
+        else:
+            set_connected(True)
+        call.return_value(None)
+    return False
+
+
+def scan_event(event, name=None, details=None):
+    path = f"{ADAPTER}/dev_C0_00_00_00_00_{name}"
+    if event == "add":
+        nearby[name] = details
+        emit("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", "(oa{sa{sv}})", path, nearby_object(name))
+    elif event == "change":
+        nearby[name].update(details)
+        device = nearby_object(name)["org.bluez.Device1"]
+        emit(path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)", "org.bluez.Device1",
+             {name: device[name] for name in ("RSSI" if key == "Broken" else key for key in details)}, [])
+    elif event == "silence":
+        emit(path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)", "org.bluez.Device1",
+             {"Connected": GLib.Variant("b", False)}, ["RSSI"])
+        nearby[name].pop("RSSI")
+    elif event == "remove":
+        del nearby[name]
+        removed(path, "org.bluez.Device1")
+    elif event == "power_off":
+        scanners.clear()
+        changed("org.bluez.Adapter1", "Powered", False, path=ADAPTER)
+    elif event == "adapter_removed":
+        scanners.clear()
+        removed(ADAPTER, "org.bluez.Adapter1")
+    elif event == "restart":
+        scanners.clear()
+        act("restart")
+    return False
+
+
+def on_adapter(sender, method, args, call):
+    how = scenario.get("scan", {})
+    if method == "SetDiscoveryFilter":
+        options = args.unpack()[0]
+        log.write("filter=" + json.dumps(options, sort_keys=True).replace(" ", "") + "\n")
+        call.return_value(None)
+    elif method == "StartDiscovery":
+        if how.get("error"):
+            call.return_dbus_error(how["error"], "scripted failure")
+        elif sender in scanners:
+            call.return_dbus_error("org.bluez.Error.InProgress", "already scanning")
+        elif how.get("slow_start_ms"):
+            GLib.timeout_add(how.pop("slow_start_ms"), started_scan, sender, call)
+        else:
+            started_scan(sender, call)
+    elif sender not in scanners:
+        call.return_dbus_error("org.bluez.Error.Failed", "No discovery started")
+    else:
+        def stopped():
+            scanners.discard(sender)
+            call.return_value(None)
+            return False
+        GLib.timeout_add(how.get("slow_stop_ms", 0), stopped)
+
+
+def started_scan(sender, call):
+    scanners.add(sender)
+    call.return_value(None)
+    for after_ms, *event in scenario.get("scan", {}).get("events", []):
+        GLib.timeout_add(after_ms, scan_event, *event)
+    return False
+
+
+def on_descriptor(path, method, args, call):
+    index = int(path[-4:], 16) - 0x10
+    if scenario.get("error"):
+        call.return_dbus_error(scenario["error"], "scripted failure")
+    elif method == "ReadValue":
+        call.return_value(GLib.Variant("(ay)", (scenario["descriptors"][index],)))
+    else:
+        value, options = args.unpack()
+        log.write(f"write={path[-4:]}:{len(options)}:{bytes(value).hex()}\n")
+        scenario["descriptors"][index] = value
+        call.return_value(None)
+
+
+def on_call(_bus, sender, path, interface, method, args, call):
     global reads
+    if path == ADAPTER or interface.endswith(("Device1", "LE1", "Descriptor1")):
+        log.write(method + "\n")
+        if path == ADAPTER:
+            on_adapter(sender, method, args, call)
+        elif interface.endswith("Descriptor1"):
+            on_descriptor(path, method, args, call)
+        else:
+            on_link(sender, interface, method, call)
+        return
     reads += method == "ReadValue"
     log.write(method + "\n")
     if method == "GetManagedObjects":
-        log.write(f"rules={count_rules(sender)}\nnotifiers={len(notifiers)}\n")
+        log.write(f"rules={count_rules(sender)}\nnotifiers={len(notifiers)}\nscanners={len(scanners)}\nlinked={int(connected or bool(connecting))}\n")
         call.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects(),)))
     elif method == "WriteValue":
         write_value(path, args, call)
@@ -280,8 +460,15 @@ def on_call(_bus, sender, path, _interface, method, args, call):
 bus = Gio.DBusConnection.new_for_address_sync(
     os.environ["DBUS_SYSTEM_BUS_ADDRESS"],
     Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-manager, characteristic = Gio.DBusNodeInfo.new_for_xml(XML).interfaces
+manager, characteristic, descriptor, device, bearer, adapter = Gio.DBusNodeInfo.new_for_xml(XML).interfaces
 bus.register_object("/", manager, on_call, None, None)
+bus.register_object(ADAPTER, adapter, on_call, None, None)
+bus.register_object(DEVICE, device, on_call, None, None)
+if scenario.get("bearer"):
+    bus.register_object(DEVICE, bearer, on_call, None, None)
+for path in objects():
+    if "/desc" in path:
+        bus.register_object(path, descriptor, on_call, None, None)
 if not scenario.get("unexported"):
     for i in range(len(values)):
         bus.register_object(f"{SERVICE}/char{i + 2:04x}", characteristic, on_call, None, None)

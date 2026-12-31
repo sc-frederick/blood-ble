@@ -51,6 +51,32 @@ priv struct Subscription {
 /// the subscription that was stopped.
 priv struct Stopping { cookie: u64, path: str }
 
+/// What BlueZ does for one scan.
+@derive(Copy, Eq)
+priv enum Discovery {
+    Off
+    /// `StartDiscovery` is unanswered.
+    Starting { cookie: u64 }
+    On
+    /// `StopDiscovery` is unanswered.
+    Stopping { cookie: u64 }
+}
+
+/// One scan. It stays until the application has closed it and BlueZ has stopped.
+priv struct LiveScan {
+    id: ble.ScanId
+    adapter: str
+    rules: Vec<u64> = []
+    /// The unanswered request for the snapshot that fills `known`, or 0.
+    seeding: u64 = 0
+    /// Signals before the snapshot say nothing it does not.
+    seeded: bool = false
+    discovery: Discovery = .Off
+    abandoned: bool = false
+    known: Vec<Object> = []
+    sightings: ble.Sightings
+}
+
 /// What a blocked call waits for.
 priv enum Awaiting {
     Reply(Awaited)
@@ -58,6 +84,10 @@ priv enum Awaiting {
     Change { device: str }
     /// Something for `ble.Inbox.take` to report.
     Arrival { subscription: ble.SubscriptionId }
+    /// Something for `ble.Sightings.take` to report.
+    Sighting { scan: ble.ScanId }
+    /// The end of an earlier scan with `adapter`.
+    Quiet { adapter: str }
 }
 
 /// One blocked call.
@@ -84,6 +114,7 @@ priv struct State {
     sessions: Vec<LiveSession> = []
     subscriptions: Vec<Subscription> = []
     stopping: Vec<Stopping> = []
+    scans: Vec<LiveScan> = []
     waiters: Vec<Waiter>
     last_ticket: u64 = 0
     /// Calls that finished and must be woken once the lock is released.
@@ -123,6 +154,13 @@ priv fn State.awaited(st: State) -> Vec<Awaited> {
     }
     for s in st.stopping { awaited.push(Awaited { cookie: s.cookie, expect: .Nothing }) }
     for r in st.rules { if r.adding != 0 { awaited.push(Awaited { cookie: r.adding, expect: .Nothing }) } }
+    // A scan can be abandoned before BlueZ has started or stopped it.
+    for s in st.scans {
+        match s.discovery {
+            .Starting { cookie } | .Stopping { cookie } => awaited.push(Awaited { cookie, expect: .Nothing })
+            .Off | .On => {}
+        }
+    }
     awaited
 }
 
@@ -181,6 +219,12 @@ priv fn State.give_up(mut st: State, error: ble.Error) {
         st.subscriptions[at].inbox.close()
         st.announce(st.subscriptions[at].id)
     }
+    // BlueZ stops scanning for a program that leaves the bus.
+    for at in 0..st.scans.len() {
+        st.scans[at].discovery = .Off
+        st.scans[at].sightings.close()
+        st.scans[at].known.clear()
+    }
     for at in 0..st.waiters.len() { st.settle(at, .Err(error.clone())) }
 }
 
@@ -223,6 +267,7 @@ priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answ
         st.stopping.retain { s => s.path != path }
         break
     }
+    st.settle_scan(cookie, outcome)
     for at in 0..st.waiters.len() {
         if st.waiters[at].awaiting is .Reply(a) {
             if a.cookie == cookie { st.settle(at, move outcome); return }
@@ -230,11 +275,107 @@ priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answ
     }
 }
 
+/// Applies a reply to the scan that caused it.
+priv fn State.settle_scan(mut st: State, cookie: u64, outcome: Result<Answer, ble.Error>) needs { Sys } {
+    for at in 0..st.scans.len() {
+        if st.scans[at].seeding == cookie {
+            st.scans[at].seeding = 0
+            if outcome is .Ok(.Objects(objects)) && !st.scans[at].sightings.is_closed() {
+                st.scans[at].seeded = true
+                for observed in seed(mut st.scans[at].known, objects, st.scans[at].adapter) { st.sight(at, observed) }
+            }
+            return
+        }
+        if (st.scans[at].discovery == Discovery.Starting { cookie }) {
+            st.scans[at].discovery = if outcome.is_ok() { .On } else { .Off }
+            // It ended while BlueZ was starting.
+            if st.scans[at].sightings.is_closed() { st.stop_discovery(at) }
+            st.sweep_scans()
+            return
+        }
+        if (st.scans[at].discovery == Discovery.Stopping { cookie }) {
+            // An error means that BlueZ was not scanning for this program.
+            st.scans[at].discovery = .Off
+            st.sweep_scans()
+            return
+        }
+    }
+}
+
+/// Removes finished scans and lets the calls that waited for them go on.
+priv fn State.sweep_scans(mut st: State) {
+    st.scans.retain { s => !s.abandoned || s.discovery != Discovery.Off }
+    for at in 0..st.waiters.len() {
+        let free = match st.waiters[at].awaiting {
+            .Quiet { adapter } => !st.is_winding_down(adapter)
+            _ => false
+        }
+        if free { st.settle(at, .Ok(.Done)) }
+    }
+}
+
+/// Reports whether an ended scan still occupies `adapter`.
+priv fn State.is_winding_down(st: State, adapter: str) -> bool {
+    for s in st.scans { if s.adapter == adapter && s.sightings.is_closed() && s.discovery != Discovery.Off { return true } }
+    false
+}
+
+priv fn State.stop_discovery(mut st: State, at: u64) needs { Sys } {
+    if st.scans[at].discovery != Discovery.On || st.broken.is_some() { return }
+    match try send_invoke(st.bus, st.scans[at].adapter, ADAPTER, "StopDiscovery") {
+        .Ok(cookie) => st.scans[at].discovery = .Stopping { cookie }
+        // Closing the connection is the only other way to stop.
+        .Err(error) => st.give_up(error)
+    }
+}
+
+/// Ends the scan at `at`. What it has seen can still be taken.
+priv fn State.end_scan(mut st: State, at: u64) needs { Sys } {
+    if st.scans[at].sightings.is_closed() { return }
+    st.scans[at].sightings.close()
+    st.scans[at].known.clear()
+    for rule in std.mem.replace(mut st.scans[at].rules, []) { st.drop_rule(rule) }
+    st.announce_sighting(st.scans[at].id)
+    st.stop_discovery(at)
+}
+
+priv fn State.close_scan(mut st: State, id: ble.ScanId) needs { Sys } {
+    let .Some(at) = st.scan(id) else { return }
+    st.end_scan(at)
+    st.scans[at].abandoned = true
+    st.announce_sighting(id)
+    st.sweep_scans()
+}
+
+priv fn State.scan(st: State, id: ble.ScanId) -> Option<u64> {
+    for at in 0..st.scans.len() { if st.scans[at].id == id && !st.scans[at].abandoned { return .Some(at) } }
+    .None
+}
+
+priv fn State.sight(mut st: State, at: u64, observed: Observed) {
+    let news = match observed {
+        .Nothing => false
+        .Seen(seen) => st.scans[at].sightings.push(seen.clone())
+        .Unclear => { st.scans[at].sightings.lose(); true }
+    }
+    if news { st.announce_sighting(st.scans[at].id) }
+}
+
+priv fn State.announce_sighting(mut st: State, scan: ble.ScanId) {
+    for at in 0..st.waiters.len() {
+        let waiting = match st.waiters[at].awaiting {
+            .Sighting { scan: wanted } => wanted == scan
+            _ => false
+        }
+        if waiting { st.settle(at, .Ok(.Done)) }
+    }
+}
+
 priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
     for at in 0..st.waiters.len() {
         let changed = match st.waiters[at].awaiting {
             .Change { device } => concerns(signal, device)
-            .Reply(_) | .Arrival { .. } => false
+            _ => false
         }
         if changed { st.settle(at, .Ok(.Done)) }
     }
@@ -251,6 +392,11 @@ priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
             .Lost => st.subscriptions[at].inbox.lose()
         }
         st.announce(st.subscriptions[at].id)
+    }
+    for at in 0..st.scans.len() {
+        if st.scans[at].sightings.is_closed() { continue }
+        if ends_scan(signal, st.scans[at].adapter) { st.end_scan(at); continue }
+        if st.scans[at].seeded { st.sight(at, observe(mut st.scans[at].known, signal, st.scans[at].adapter)) }
     }
     let at: u64 = 0
     while at < st.sessions.len() {
@@ -314,10 +460,7 @@ priv fn State.end(mut st: State, at: u64) needs { Sys } {
 /// Asks the bus for a rule. Release it with [[State.drop_rule]].
 priv fn State.add_rule(mut st: State, text: str, holder: Option<ble.SessionId>, waker: std.sys.Waker) -> (u64, u64) needs { Sys } fails { ble.Error } {
     let ticket = st.start(.AddMatch { rule: text.clone() }, holder, waker)?
-    let adding: u64 = 0
-    for w in st.waiters {
-        if w.ticket == ticket { if w.awaiting is .Reply(a) { adding = a.cookie } }
-    }
+    let adding = st.cookie_of(ticket)
     st.last_rule += 1
     st.rules.push(Rule { id: st.last_rule, text: text.clone(), adding })
     (st.last_rule, ticket)
@@ -365,6 +508,14 @@ priv fn State.start(mut st: State, request: Request, holder: Option<ble.SessionI
     st.enlist(.Reply(awaited), holder, waker)
 }
 
+/// The cookie of the reply that call `ticket` waits for.
+priv fn State.cookie_of(st: State, ticket: u64) -> u64 {
+    for w in st.waiters {
+        if w.ticket == ticket { if w.awaiting is .Reply(a) { return a.cookie } }
+    }
+    0
+}
+
 /// Removes a call if it has finished, and returns its outcome.
 priv fn State.take(mut st: State, ticket: u64) -> Option<Result<Answer, ble.Error>> {
     for at in 0..st.waiters.len() {
@@ -403,8 +554,7 @@ priv fn State.start_write(mut st: State, id: ble.CharacteristicId, value: [u8], 
     let target = st.target(id)?
     target.properties.check_write(mode, value.len())?
     // A caller can expire while waiting for the lock or draining signals.
-    if std.tasks.scope_cancelled() { fail .Cancelled }
-    if std.sys.Clock.now() >= caller.deadline_ns { fail .TimedOut }
+    caller.check()?
     let awaited = send_write(st.bus, target.path, value, mode)?
     st.enlist(.Reply(awaited), .Some(id.session()), caller.waker)
 }
@@ -412,7 +562,39 @@ priv fn State.start_write(mut st: State, id: ble.CharacteristicId, value: [u8], 
 /// Starts a read, if its session is still alive.
 priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
     let path = st.target(id)?.path
-    st.start(.Read { path }, .Some(id.session()), waker)?
+    st.start(.Read { path, interface: GATT_CHARACTERISTIC }, .Some(id.session()), waker)?
+}
+
+priv fn State.descriptors(mut st: State, id: ble.CharacteristicId) -> Vec<ble.Descriptor> needs { Sys } fails { ble.Error } {
+    let _ = st.target(id)?
+    let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
+    let out: Vec<ble.Descriptor> = []
+    for d in 0..st.sessions[at].gatt.descriptors.len() {
+        let found = st.sessions[at].gatt.descriptors[d]
+        if found.characteristic == id.index() { out.push(ble.Descriptor { id: ble.DescriptorId.new(id.session(), d), uuid: found.uuid }) }
+    }
+    out
+}
+
+/// Resolves a descriptor as [[State.target]] does a characteristic.
+priv fn State.descriptor_path(mut st: State, id: ble.DescriptorId) -> str needs { Sys } fails { ble.Error } {
+    st.catch_up()
+    let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
+    if id.index() >= st.sessions[at].gatt.descriptors.len() { fail .StaleHandle }
+    st.sessions[at].gatt.descriptors[id.index()].path.clone()
+}
+
+priv fn State.start_descriptor_read(mut st: State, id: ble.DescriptorId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let path = st.descriptor_path(id)?
+    st.start(.Read { path, interface: GATT_DESCRIPTOR }, .Some(id.session()), waker)?
+}
+
+priv fn State.start_descriptor_write(mut st: State, id: ble.DescriptorId, value: [u8], caller: Caller) -> u64 needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let path = st.descriptor_path(id)?
+    if value.len() > 512 { fail .InvalidValueLength }
+    caller.check()?
+    let awaited = send_descriptor_write(st.bus, path, value)?
+    st.enlist(.Reply(awaited), .Some(id.session()), caller.waker)
 }
 
 /// Reserves the characteristic and starts to collect its values, before BlueZ is asked for any.
@@ -450,9 +632,7 @@ priv fn State.start_notify(mut st: State, id: ble.SubscriptionId, session: ble.S
     let path = st.subscriptions[at].path.clone()
     if again { st.stop_notify(path) }
     let ticket = st.start(.StartNotify { path }, .Some(session), waker)?
-    for w in st.waiters {
-        if w.ticket == ticket { if w.awaiting is .Reply(a) { st.subscriptions[at].starting = a.cookie } }
-    }
+    st.subscriptions[at].starting = st.cookie_of(ticket)
     ticket
 }
 
@@ -467,12 +647,12 @@ priv fn State.unsubscribe(mut st: State, subscription: ble.SubscriptionId) needs
 }
 
 /// What the next step of `next` is.
-priv enum Step { Take(Vec<u8>), Wait { ticket: u64 } }
+priv enum Step<T> { Take(T), Wait { ticket: u64 } }
 
 /// Takes a value, or registers a call that finishes when it is worth trying again.
 ///
 /// A value leaves the inbox only here, on its way to the caller, so a cancelled call loses nothing.
-priv fn State.next(mut st: State, subscription: ble.SubscriptionId, waker: std.sys.Waker) -> Step needs { Sys } fails { ble.Error } {
+priv fn State.next(mut st: State, subscription: ble.SubscriptionId, waker: std.sys.Waker) -> Step<Vec<u8>> needs { Sys } fails { ble.Error } {
     st.catch_up()
     for at in 0..st.subscriptions.len() {
         if st.subscriptions[at].id == subscription {
@@ -481,6 +661,66 @@ priv fn State.next(mut st: State, subscription: ble.SubscriptionId, waker: std.s
         }
     }
     fail .StaleHandle
+}
+
+/// Reserves `adapter` for a scan, or registers a call that finishes when an earlier scan is over.
+priv fn State.open_scan(mut st: State, filter: ble.ScanFilter, capacity: u64, adapter: str, waker: std.sys.Waker) -> Step<ble.ScanId> needs { Sys } fails { ble.Error } {
+    st.catch_up()
+    if st.broken is .Some(error) { fail error.clone() }
+    st.sweep_scans()
+    for s in st.scans { if s.adapter == adapter && !s.sightings.is_closed() { fail .Busy } }
+    if st.is_winding_down(adapter) { return .Wait { ticket: st.enlist(.Quiet { adapter: adapter.clone() }, .None, waker) } }
+    let id = ble.ScanId.fresh()
+    st.scans.push(LiveScan { id, adapter: adapter.clone(), sightings: ble.Sightings.new(filter, capacity) })
+    .Take(id)
+}
+
+priv fn State.add_scan_rule(mut st: State, id: ble.ScanId, text: str, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let at = st.open_scan_at(id)?
+    let (rule, ticket) = st.add_rule(text, .None, waker)?
+    st.scans[at].rules.push(rule)
+    ticket
+}
+
+/// The position of a scan that is still running.
+priv fn State.open_scan_at(st: State, id: ble.ScanId) -> u64 fails { ble.Error } {
+    let .Some(at) = st.scan(id) else { fail .Unavailable { detail: "the scan ended while it was starting" } }
+    if st.scans[at].sightings.is_closed() { fail .Unavailable { detail: "the scan ended while it was starting" } }
+    at
+}
+
+priv fn State.start_seed(mut st: State, id: ble.ScanId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let at = st.open_scan_at(id)?
+    let ticket = st.start(.FetchObjects, .None, waker)?
+    st.scans[at].seeding = st.cookie_of(ticket)
+    ticket
+}
+
+priv fn State.start_discovery(mut st: State, id: ble.ScanId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let at = st.open_scan_at(id)?
+    let ticket = st.start(.Invoke { path: st.scans[at].adapter.clone(), interface: ADAPTER, method: "StartDiscovery" }, .None, waker)?
+    st.scans[at].discovery = .Starting { cookie: st.cookie_of(ticket) }
+    ticket
+}
+
+priv fn State.next_sighting(mut st: State, scan: ble.ScanId, waker: std.sys.Waker) -> Step<ble.Advertisement> needs { Sys } fails { ble.Error } {
+    st.catch_up()
+    let .Some(at) = st.scan(scan) else { fail .StaleHandle }
+    if st.scans[at].sightings.take()? is .Some(seen) { return .Take(seen) }
+    .Wait { ticket: st.enlist(.Sighting { scan }, .None, waker) }
+}
+
+/// Gives up a connection this backend was making, unless a session has started to use it.
+priv fn State.hang_up(mut st: State, device: str, interface: str) needs { Sys } {
+    if st.broken.is_some() { return }
+    for s in st.sessions { if s.device == device { return } }
+    if (try send_invoke(st.bus, device, interface, "Disconnect")) is .Err(error) { st.give_up(error) }
+}
+
+/// Asks for a disconnect. `ending` receives the sessions that must be over once it succeeds.
+priv fn State.start_disconnect(mut st: State, device: str, interface: str, mut ending: Vec<ble.SessionId>, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    for s in st.sessions { if s.device == device { ending.push(s.id) } }
+    st.start(.Invoke { path: device.clone(), interface: interface.clone(), method: "Disconnect" }, .None, waker)?
 }
 
 priv fn State.services(mut st: State, session: ble.SessionId) -> Vec<ble.Service> needs { Sys } fails { ble.Error } {
@@ -648,7 +888,8 @@ priv fn watch(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller,
     }
 }
 
-priv fn attach(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+/// Attaches to `device_id`. With `dial_first`, connects to it if needed.
+priv fn attach(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble.DeviceId, dial_first: bool, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let device = device_id.raw().to_owned()
     if !is_object_path(device) { fail .DeviceNotFound }
     let caller = open_call(state, timeout)?
@@ -656,11 +897,111 @@ priv fn attach(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble.Dev
     defer wake_finished(state)
     let rules: Vec<u64> = []
     // Subscribing first means that no change after the snapshot can be missed.
-    let joined = try { watch(state, mut caller, device, mut rules)?; join(state, mut caller, device, rules)? }
+    let dialled: Option<str> = .None
+    let joined = try {
+        watch(state, mut caller, device, mut rules)?
+        if dial_first { dial(state, mut caller, device, mut dialled)? }
+        join(state, mut caller, device, rules)?
+    }
     if joined.is_err() {
-        std.sync.Shared.with_mutex(state) { mut st => for rule in rules { st.drop_rule(rule) } }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            for rule in rules { st.drop_rule(rule) }
+            if dialled is .Some(interface) { st.hang_up(device, interface) }
+        }
     }
     joined?
+}
+
+/// Connects to `device` unless it is connected. `dialled` receives the interface used if there may
+/// be a connection to give up later, even on failure.
+priv fn dial(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, mut dialled: Option<str>) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let objects = fetch_objects(state, mut caller)?
+    match readiness(objects, device)? {
+        .Missing => fail .DeviceNotFound
+        .Ready | .Discovering => return
+        .Disconnected => {}
+    }
+    let interface = link_interface(objects, device)
+    let ticket = std.sync.Shared.with_mutex(state) { mut st =>
+        st.start(.Invoke { path: device.clone(), interface: interface.clone(), method: "Connect" }, .None, caller.waker)?
+    }
+    match try wait_for(state, mut caller, ticket) {
+        .Ok(_) => dialled = .Some(interface)
+        // Another program connected first, so the connection is not this call's to give up.
+        .Err(.Backend { code: "org.bluez.Error.AlreadyConnected", .. }) => {}
+        .Err(error) => {
+            // BlueZ goes on connecting after its caller has left.
+            if error is .TimedOut || error is .Cancelled { dialled = .Some(interface) }
+            fail connect_error(error)
+        }
+    }
+}
+
+priv fn disconnect(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble.DeviceId, timeout: std.time.Duration) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let device = device_id.raw().to_owned()
+    if !is_object_path(device) { fail .DeviceNotFound }
+    let caller = open_call(state, timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    let objects = fetch_objects(state, mut caller)?
+    match readiness(objects, device)? {
+        .Missing => fail .DeviceNotFound
+        .Disconnected => fail .NotConnected
+        .Ready | .Discovering => {}
+    }
+    let interface = link_interface(objects, device)
+    let ending: Vec<ble.SessionId> = []
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_disconnect(device, interface, mut ending, caller.waker)? }
+    let _ = wait_for(state, mut caller, ticket) catch { e => fail if e is .StaleHandle { ble.Error.DeviceNotFound } else { e } }
+    // The signal that ends them can come after the reply.
+    std.sync.Shared.with_mutex(state) { mut st => for id in ending { st.detach(id) } }
+}
+
+priv fn start_scan(state: std.sync.Shared<std.sync.Mutex<State>>, filter: ble.ScanFilter, capacity: u64, timeout: std.time.Duration) -> ble.ScanId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = open_call(state, timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    let adapter = pick_adapter(fetch_objects(state, mut caller)?, filter.adapter)?
+    if !is_object_path(adapter) { fail .Malformed { detail: "invalid adapter path" } }
+    let scan = reserve_scan(state, mut caller, filter, capacity, adapter)?
+    errdefer std.sync.Shared.with_mutex(state) { mut st => st.close_scan(scan) }
+    for text in scan_rules(adapter) {
+        let rule = std.sync.Shared.with_mutex(state) { mut st => st.add_scan_rule(scan, text, caller.waker)? }
+        let _ = wait_for(state, mut caller, rule)?
+    }
+    let seeding = std.sync.Shared.with_mutex(state) { mut st => st.start_seed(scan, caller.waker)? }
+    let _ = wait_for(state, mut caller, seeding)?
+    // BlueZ combines the filters of all programs, so the scan checks every device again.
+    let _ = request(state, mut caller, .SetFilter { adapter, services: filter.services.clone(), min_rssi: filter.min_rssi }, .None)?
+    let starting = std.sync.Shared.with_mutex(state) { mut st => st.start_discovery(scan, caller.waker)? }
+    let _ = wait_for(state, mut caller, starting)?
+    scan
+}
+
+/// Waits until BlueZ has finished an earlier scan, because it allows one per program and adapter.
+priv fn reserve_scan(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, filter: ble.ScanFilter, capacity: u64, adapter: str) -> ble.ScanId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    while true {
+        let step = std.sync.Shared.with_mutex(state) { mut st => st.open_scan(filter, capacity, adapter, caller.waker)? }
+        match move step {
+            .Take(scan) => return scan
+            .Wait { ticket } => { let _ = wait_for(state, mut caller, ticket)? }
+        }
+    }
+    fail .TimedOut
+}
+
+priv fn next_sighting(state: std.sync.Shared<std.sync.Mutex<State>>, scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = Caller.open(timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    while true {
+        let step = std.sync.Shared.with_mutex(state) { mut st => st.next_sighting(scan, caller.waker)? }
+        match move step {
+            .Take(seen) => return seen
+            .Wait { ticket } => { let _ = wait_for(state, mut caller, ticket)? }
+        }
+    }
+    fail .TimedOut
 }
 
 priv fn join(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, rules: Vec<u64>) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
@@ -693,6 +1034,25 @@ priv fn read(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.Characterist
         .Bytes(value) => value
         _ => fail .Malformed { detail: "unexpected reply to ReadValue" }
     }
+}
+
+priv fn read_descriptor(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.DescriptorId, timeout: std.time.Duration) -> Vec<u8> needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = Caller.open(timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_descriptor_read(id, caller.waker)? }
+    match move wait_for(state, mut caller, ticket)? {
+        .Bytes(value) => value
+        _ => fail .Malformed { detail: "unexpected reply to ReadValue" }
+    }
+}
+
+priv fn write_descriptor(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.DescriptorId, value: [u8], timeout: std.time.Duration) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = Caller.open(timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_descriptor_write(id, value, caller)? }
+    let _ = wait_for(state, mut caller, ticket)?
 }
 
 priv fn write(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
@@ -746,7 +1106,7 @@ priv fn next(state: std.sync.Shared<std.sync.Mutex<State>>, subscription: ble.Su
 ///
 /// Tasks can share this layer. Calls that wait do not hold up other calls, and cancelling a task
 /// scope ends its calls with `Error.Cancelled`. Ending the layer's scope closes only its bus
-/// connection. Devices stay connected.
+/// connection, which also ends its scans and subscriptions. Devices stay connected.
 pub layer Client: ble.Central needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = state_open()?
     defer state_release(move state)
@@ -754,7 +1114,33 @@ pub layer Client: ble.Central needs { Sys, std.sys.Clock, std.sys.Poll } fails {
     fn adapters() -> Vec<ble.Adapter> fails { ble.Error } { parse_adapters(local_objects(state)?)? }
     fn devices() -> Vec<ble.Device> fails { ble.Error } { parse_devices(local_objects(state)?)? }
     fn attach(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
-        ble.bluez.attach(state, device, timeout)?
+        ble.bluez.attach(state, device, false, timeout)?
+    }
+    fn connect(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
+        ble.bluez.attach(state, device, true, timeout)?
+    }
+    fn disconnect(device: ble.DeviceId, timeout: std.time.Duration) fails { ble.Error } {
+        ble.bluez.disconnect(state, device, timeout)?
+    }
+    fn start_scan(filter: ble.ScanFilter, capacity: u64, timeout: std.time.Duration) -> ble.ScanId fails { ble.Error } {
+        ble.bluez.start_scan(state, filter, capacity, timeout)?
+    }
+    fn next_sighting(scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement fails { ble.Error } {
+        ble.bluez.next_sighting(state, scan, timeout)?
+    }
+    fn stop_scan(scan: ble.ScanId) {
+        defer wake_finished(state)
+        std.sync.Shared.with_mutex(state) { mut st => st.close_scan(scan) }
+    }
+    fn descriptors(characteristic: ble.CharacteristicId) -> Vec<ble.Descriptor> fails { ble.Error } {
+        defer wake_finished(state)
+        std.sync.Shared.with_mutex(state) { mut st => st.descriptors(characteristic)? }
+    }
+    fn read_descriptor(descriptor: ble.DescriptorId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
+        ble.bluez.read_descriptor(state, descriptor, timeout)?
+    }
+    fn write_descriptor(descriptor: ble.DescriptorId, value: [u8], timeout: std.time.Duration) fails { ble.Error } {
+        ble.bluez.write_descriptor(state, descriptor, value, timeout)?
     }
     fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
         ble.bluez.read(state, characteristic, timeout)?

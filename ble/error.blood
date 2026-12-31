@@ -8,12 +8,16 @@ namespace ble
 pub enum Error {
     /// The Bluetooth service or its connection is missing or has gone away.
     Unavailable { detail: str }
+    /// Bluetooth is switched off, or there is no adapter to use.
+    NotReady { detail: str }
     /// The operating system refused this process access to Bluetooth.
     AccessDenied { detail: str }
     /// No known device has this id.
     DeviceNotFound
     /// The device has no Low Energy connection.
     NotConnected
+    /// The device did not accept a connection. It may be out of range or not advertising.
+    ConnectFailed { detail: str }
     /// The peripheral refused the operation, often because it needs pairing or authorization.
     NotPermitted { detail: str }
     /// The attribute or backend does not support the operation.

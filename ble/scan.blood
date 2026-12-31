@@ -1,0 +1,124 @@
+/// Scanning: filters, sightings and the buffer behind every scan.
+namespace ble
+
+/// Names one scan. Never reused by any backend in the same process.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScanId { priv raw: u64 }
+
+/// Creates an id no other scan in this process has. For backend authors.
+pub fn ScanId.fresh() -> ScanId { ScanId { raw: std.sync.next_unique_id() } }
+
+/// Which devices a scan reports. Every condition that is set must hold.
+@derive(Eq, Show)
+pub struct ScanFilter {
+    /// The adapter to scan with. Without one, the backend picks an adapter that is switched on.
+    pub adapter: Option<AdapterId> = .None
+    /// Reports devices with at least one of these services. Empty matches every device.
+    pub services: Vec<std.Uuid> = []
+    pub address: Option<str> = .None
+    /// Compares the start of the device's name, including case.
+    pub name_prefix: Option<str> = .None
+    /// The weakest signal to report, in dBm. A device without a signal strength does not match.
+    pub min_rssi: Option<i64> = .None
+}
+
+/// Data a manufacturer puts in its advertisements, under a company id from the Bluetooth SIG.
+@derive(Eq, Show)
+pub struct ManufacturerData { pub company: u16, pub data: Vec<u8> }
+
+/// Data advertised for one service.
+@derive(Eq, Show)
+pub struct ServiceData { pub service: std.Uuid, pub data: Vec<u8> }
+
+/// What is known about a device when a scan sees it.
+///
+/// Backends merge what a device has sent so far, so a field can come from an earlier packet than
+/// the one that caused this report.
+@derive(Eq, Show)
+pub struct Advertisement {
+    pub device: DeviceId
+    pub address: str
+    pub name: Option<str> = .None
+    /// Signal strength in dBm, as last measured.
+    pub rssi: Option<i64> = .None
+    /// The transmit power the device says it uses, in dBm.
+    pub tx_power: Option<i64> = .None
+    /// Services the device has advertised, or that are known from an earlier connection.
+    pub services: Vec<std.Uuid> = []
+    pub manufacturer_data: Vec<ManufacturerData> = []
+    pub service_data: Vec<ServiceData> = []
+}
+
+/// Reports whether `seen` satisfies every condition apart from the adapter.
+pub fn ScanFilter.matches(f: ScanFilter, seen: Advertisement) -> bool {
+    if f.address is .Some(address) {
+        if !std.text.eq_ignore_ascii_case(address, seen.address) { return false }
+    }
+    if f.name_prefix is .Some(prefix) {
+        if !(seen.name.clone() ?? "").starts_with(prefix) || seen.name.is_none() { return false }
+    }
+    if f.min_rssi is .Some(least) {
+        if seen.rssi is .Some(rssi) { if rssi < least { return false } } else { return false }
+    }
+    if f.services.is_empty() { return true }
+    for wanted in f.services {
+        if seen.services.contains(wanted) { return true }
+        for d in seen.service_data { if d.service == wanted { return true } }
+    }
+    false
+}
+
+/// Holds what a scan has seen until the application takes it. For backend authors.
+///
+/// A device seen again before its last report was taken replaces that report, so a chatty device
+/// uses one place. If too many devices are waiting, new ones are counted and then reported as one
+/// `Error.Overflow` after the devices before the gap.
+pub struct Sightings {
+    priv filter: ScanFilter
+    priv waiting: Vec<Advertisement>
+    priv capacity: u64
+    priv lost: u64
+    priv closed: bool
+}
+
+/// Creates an open buffer for up to `capacity` devices. A capacity of 0 counts as 1.
+pub fn Sightings.new(filter: ScanFilter, capacity: u64) -> Sightings {
+    Sightings { filter: filter.clone(), waiting: [], capacity: if capacity == 0 { 1 } else { capacity }, lost: 0, closed: false }
+}
+
+/// Adds a sighting if it matches the filter. Reports whether a waiting application should look.
+pub fn Sightings.push(mut s: Sightings, move seen: Advertisement) -> bool {
+    if s.closed || !s.filter.matches(seen) { return false }
+    for at in 0..s.waiting.len() {
+        if s.waiting[at].device == seen.device {
+            s.waiting[at] = move seen
+            return true
+        }
+    }
+    if s.lost > 0 || s.waiting.len() >= s.capacity { s.lost += 1 } else { s.waiting.push(move seen) }
+    true
+}
+
+/// Records a sighting whose contents are unknown.
+pub fn Sightings.lose(mut s: Sightings) { if !s.closed { s.lost += 1 } }
+
+/// Accepts no more sightings. Those already received can still be taken.
+pub fn Sightings.close(mut s: Sightings) { s.closed = true }
+
+pub fn Sightings.is_closed(s: Sightings) -> bool { s.closed }
+
+/// Takes the device that has waited longest, or returns `.None` if the application has to wait.
+///
+/// Fails with `Error.Overflow` at a gap, and with `Error.StaleHandle` once a closed scan is empty.
+pub fn Sightings.take(mut s: Sightings) -> Option<Advertisement> fails { Error } {
+    if !s.waiting.is_empty() {
+        if (try s.waiting.remove(0)) is .Ok(seen) { return .Some(seen) }
+    }
+    if s.lost > 0 {
+        let lost = s.lost
+        s.lost = 0
+        fail .Overflow { lost }
+    }
+    if s.closed { fail .StaleHandle }
+    .None
+}

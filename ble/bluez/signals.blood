@@ -1,4 +1,4 @@
-/// Which BlueZ signals end a session. Pure code, tested with fixtures.
+/// What BlueZ's signals mean for sessions, subscriptions and scans. Pure code, tested with fixtures.
 namespace ble.bluez
 
 priv const BLUEZ: str = "org.bluez"
@@ -7,6 +7,7 @@ priv const BLUEZ: str = "org.bluez"
 @derive(Eq, Show)
 priv enum Signal {
     PropertiesChanged { path: str, interface: str, changed: Vec<Property>, invalidated: Vec<str> }
+    InterfacesAdded(Object)
     InterfacesRemoved { path: str, interfaces: Vec<str> }
     /// A bus name gained, lost or changed its owner.
     OwnerChanged { name: str }
@@ -94,8 +95,9 @@ priv fn ends_session(signal: Signal, device: str) -> bool {
         }
         .InterfacesRemoved { path, interfaces } => {
             if path == device { return interfaces.contains(DEVICE) || interfaces.contains(BEARER_LE) }
-            path.starts_with("$device/") && (interfaces.contains(GATT_SERVICE) || interfaces.contains(GATT_CHARACTERISTIC))
+            path.starts_with("$device/") && (interfaces.contains(GATT_SERVICE) || interfaces.contains(GATT_CHARACTERISTIC) || interfaces.contains(GATT_DESCRIPTOR))
         }
+        .InterfacesAdded(_) => false
         .OwnerChanged { name } => name == BLUEZ
         .Unreadable => true
     }
@@ -106,6 +108,7 @@ priv fn concerns(signal: Signal, device: str) -> bool {
     match signal {
         .PropertiesChanged { path, .. } => path == device
         .InterfacesRemoved { path, .. } => path == device || path.starts_with("$device/")
+        .InterfacesAdded(_) => false
         .OwnerChanged { name } => name == BLUEZ
         .Unreadable => true
     }

@@ -1,0 +1,125 @@
+/// What a scan learns from BlueZ's objects and signals. Pure code, tested with fixtures.
+namespace ble.bluez
+
+/// The match rules a scan with `adapter` needs. `adapter` must satisfy [[is_object_path]].
+priv fn scan_rules(adapter: str) -> Vec<str> {
+    let manager = "type='signal',sender='$BLUEZ',interface='org.freedesktop.DBus.ObjectManager'"
+    let properties = "type='signal',sender='$BLUEZ',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
+    [
+        "$properties,path_namespace='$adapter',arg0='$DEVICE'",
+        "$properties,path='$adapter',arg0='$ADAPTER'",
+        // A trailing slash matches everything below the path.
+        "$manager,member='InterfacesAdded',arg0path='$adapter/'",
+        "$manager,member='InterfacesRemoved',arg0path='$adapter/'",
+        "$manager,member='InterfacesRemoved',arg0path='$adapter'",
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$BLUEZ'",
+    ]
+}
+
+/// The adapter to scan with: `wanted`, or the first one that is switched on.
+priv fn pick_adapter(objects: [Object], wanted: Option<ble.AdapterId>) -> str fails { ble.Error } {
+    for a in parse_adapters(objects)? {
+        if wanted is .Some(id) {
+            if a.id != id { continue }
+            if !a.powered { fail .NotReady { detail: "the adapter is switched off" } }
+        }
+        if a.powered { return a.id.raw().to_owned() }
+    }
+    fail .NotReady { detail: if wanted.is_some() { "there is no such adapter" } else { "no adapter is switched on" } }
+}
+
+/// Reports whether `signal` means that BlueZ no longer scans with `adapter` for this program.
+priv fn ends_scan(signal: Signal, adapter: str) -> bool {
+    match signal {
+        .PropertiesChanged { path, interface, changed, .. } => {
+            if path != adapter || interface != ADAPTER { return false }
+            for p in changed { if p.name == "Powered" && p.value != .Flag(true) { return true } }
+            false
+        }
+        .InterfacesRemoved { path, interfaces } => path == adapter && interfaces.contains(ADAPTER)
+        .OwnerChanged { name } => name == BLUEZ
+        .InterfacesAdded(_) | .Unreadable => false
+    }
+}
+
+/// What one signal says about devices in range.
+@derive(Eq, Show)
+priv enum Observed {
+    Nothing
+    Seen(ble.Advertisement)
+    /// A device may have been seen, but the signal could not be decoded.
+    Unclear
+}
+
+/// Starts from a snapshot. Fills `known` and returns the devices in range at that moment.
+///
+/// BlueZ keeps a signal strength only while some program scans, so other devices are not reported
+/// until they are seen.
+priv fn seed(mut known: Vec<Object>, objects: [Object], adapter: str) -> Vec<Observed> {
+    let out: Vec<Observed> = []
+    known.clear()
+    for o in objects {
+        let .Some(device) = device_object(o, adapter) else { continue }
+        if has_signal_strength(device) { out.push(sighting(device)) }
+        known.push(device)
+    }
+    out
+}
+
+/// Updates `known` with `signal` and reports the device it shows to be in range.
+priv fn observe(mut known: Vec<Object>, signal: Signal, adapter: str) -> Observed {
+    match signal {
+        .InterfacesAdded(o) => {
+            let .Some(at) = position_of(known, o.path) else {
+                let .Some(device) = device_object(o, adapter) else { return .Nothing }
+                let seen: Observed = if has_signal_strength(device) { sighting(device) } else { .Nothing }
+                known.push(device)
+                return seen
+            }
+            // An interface was added to a device that is already known.
+            for i in o.interfaces {
+                if i.name != DEVICE && i.name != BEARER_LE && i.name != BEARER_CLASSIC { continue }
+                known[at].interfaces.retain { old => old.name != i.name }
+                known[at].interfaces.push(i.clone())
+            }
+            if device_object(o, adapter).is_some() && has_signal_strength(known[at]) { sighting(known[at]) } else { .Nothing }
+        }
+        .PropertiesChanged { path, interface, changed, invalidated } => {
+            if interface != DEVICE { return .Nothing }
+            let .Some(at) = position_of(known, path) else { return .Nothing }
+            for i in 0..known[at].interfaces.len() {
+                if known[at].interfaces[i].name != DEVICE { continue }
+                known[at].interfaces[i].properties.retain { old => !invalidated.contains(old.name) && !names(changed).contains(old.name) }
+                for p in changed { known[at].interfaces[i].properties.push(p.clone()) }
+            }
+            // Other changes, such as a disconnect, say nothing about being in range.
+            for name in names(changed) {
+                if name == "RSSI" || name == "ManufacturerData" || name == "ServiceData" || name == "AdvertisingData" { return sighting(known[at]) }
+            }
+            .Nothing
+        }
+        .InterfacesRemoved { path, interfaces } => {
+            if interfaces.contains(DEVICE) { known.retain { o => o.path != path } }
+            .Nothing
+        }
+        .OwnerChanged { .. } => .Nothing
+        .Unreadable => .Unclear
+    }
+}
+
+priv fn names(properties: Vec<Property>) -> Vec<str> { [p.name.clone() for p in properties] }
+
+priv fn position_of(objects: Vec<Object>, path: str) -> Option<u64> {
+    for at in 0..objects.len() { if objects[at].path == path { return .Some(at) } }
+    .None
+}
+
+/// Describes `device`. A device that BlueZ reports as Classic-only is left out.
+priv fn sighting(device: Object) -> Observed {
+    if is_classic_only(device) { return .Nothing }
+    match try parse_advertisement(device) {
+        .Ok(.Some(seen)) => .Seen(seen)
+        .Ok(.None) => .Nothing
+        .Err(_) => .Unclear
+    }
+}

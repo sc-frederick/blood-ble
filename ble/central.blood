@@ -31,12 +31,28 @@ pub shareable service Central {
     fn devices() -> Vec<Device> fails { Error }
     /// Joins the existing connection to `device` and waits for its services to be discovered.
     fn attach(device: DeviceId, timeout: std.time.Duration) -> SessionId fails { Error }
+    /// Connects to `device` over Low Energy if needed, then attaches. See [[connect]].
+    fn connect(device: DeviceId, timeout: std.time.Duration) -> SessionId fails { Error }
+    /// Ends the device's Low Energy connection for every program. See [[disconnect]].
+    fn disconnect(device: DeviceId, timeout: std.time.Duration) fails { Error }
+    /// Starts to look for devices. See [[scan]].
+    fn start_scan(filter: ScanFilter, capacity: u64, timeout: std.time.Duration) -> ScanId fails { Error }
+    /// Takes the next device a scan has seen, waiting for one if there is none.
+    fn next_sighting(scan: ScanId, timeout: std.time.Duration) -> Advertisement fails { Error }
+    /// Ends a scan. Other programs' scans continue.
+    fn stop_scan(scan: ScanId)
     /// Lists the services found when the session was attached.
     fn services(session: SessionId) -> Vec<Service> fails { Error }
     /// Reads a characteristic's current value from the peripheral.
     fn read(characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { Error }
     /// Writes one value in the requested mode. See [[Session.write]] for delivery guarantees.
     fn write(characteristic: CharacteristicId, value: [u8], mode: WriteMode, timeout: std.time.Duration) fails { Error }
+    /// Lists a characteristic's descriptors, as found when the session was attached.
+    fn descriptors(characteristic: CharacteristicId) -> Vec<Descriptor> fails { Error }
+    /// Reads a descriptor's current value from the peripheral.
+    fn read_descriptor(descriptor: DescriptorId, timeout: std.time.Duration) -> Vec<u8> fails { Error }
+    /// Writes a descriptor and waits for the peripheral's acknowledgement.
+    fn write_descriptor(descriptor: DescriptorId, value: [u8], timeout: std.time.Duration) fails { Error }
     /// Asks the peripheral to send this characteristic's changes, as notifications or indications.
     ///
     /// Holds up to `capacity` values until `next` takes them. Fails with `Error.Busy` if this backend
@@ -61,6 +77,60 @@ pub linear struct Session { priv id: SessionId }
 pub fn attach(device: DeviceId, timeout: std.time.Duration) -> Session needs { Central } fails { Error } {
     let id = Central.attach(device, timeout)?
     Session { id }
+}
+
+/// Connects to `device` over Low Energy if it is not connected, then attaches.
+///
+/// The device must be known to the system, usually from a [[scan]]. `timeout` covers connecting and
+/// service discovery. `Error.ConnectFailed` means the device did not answer, and `Error.Busy` that
+/// another connection attempt is running. Use [[Backoff]] to space out further attempts.
+///
+/// A call that fails, times out or is cancelled also gives up the connection it was making, unless
+/// this backend has a session on it. Closing the session leaves the device connected, so call
+/// [[disconnect]] when nothing needs it any more.
+pub fn connect(device: DeviceId, timeout: std.time.Duration) -> Session needs { Central } fails { Error } {
+    let id = Central.connect(device, timeout)?
+    Session { id }
+}
+
+/// Ends the device's Low Energy connection, including for other programs that use it.
+///
+/// Every session on the device has ended when this returns. Fails with `Error.NotConnected` if there
+/// is no connection. The device stays paired.
+pub fn disconnect(device: DeviceId, timeout: std.time.Duration) needs { Central } fails { Error } {
+    Central.disconnect(device, timeout)?
+}
+
+/// A running scan. Release it with [[Scan.close]].
+pub linear struct Scan { priv id: ScanId }
+
+/// Starts to look for devices that match `filter`.
+///
+/// Holds up to `capacity` devices until [[Scan.next]] takes them. `timeout` covers only starting.
+/// Each adapter can have one scan at a time in this backend, and another fails with `Error.Busy`.
+/// Scanning uses the radio and the device's battery, so close the scan once you have what you need.
+pub fn scan(filter: ScanFilter, capacity: u64, timeout: std.time.Duration) -> Scan needs { Central } fails { Error } {
+    let id = Central.start_scan(filter, capacity, timeout)?
+    Scan { id }
+}
+
+/// This scan's id, which other tasks can pass to `Central.next_sighting`.
+pub fn Scan.id(s: Scan) -> ScanId { s.id }
+
+/// Takes the next device seen, waiting for one if there is none. A device is reported again when it
+/// is seen again.
+///
+/// - `Error.TimedOut` means nothing new was seen in time. Call again to keep waiting.
+/// - `Error.Overflow` marks where sightings were dropped. Later calls return what came after.
+/// - `Error.StaleHandle` means the scan ended, for example because Bluetooth was switched off.
+pub fn Scan.next(s: Scan, timeout: std.time.Duration) -> Advertisement needs { Central } fails { Error } {
+    Central.next_sighting(s.id, timeout)?
+}
+
+/// Ends the scan and discards what was not taken.
+pub fn Scan.close(move s: Scan) needs { Central } {
+    let Scan { id } = move s
+    Central.stop_scan(id)
 }
 
 /// This session's id.
@@ -89,6 +159,29 @@ pub fn Session.read(s: Session, characteristic: CharacteristicId, timeout: std.t
 pub fn Session.write(s: Session, characteristic: CharacteristicId, value: [u8], mode: WriteMode, timeout: std.time.Duration) needs { Central } fails { Error } {
     if characteristic.session() != s.id { fail .StaleHandle }
     Central.write(characteristic, value, mode, timeout)?
+}
+
+/// Lists a characteristic's descriptors, as found when the session was attached.
+///
+/// Backends may leave out the descriptor that turns notifications on (`0x2902`), because
+/// [[Session.subscribe]] manages it.
+pub fn Session.descriptors(s: Session, characteristic: CharacteristicId) -> Vec<Descriptor> needs { Central } fails { Error } {
+    if characteristic.session() != s.id { fail .StaleHandle }
+    Central.descriptors(characteristic)?
+}
+
+/// Reads a descriptor's current value. An id from another session fails with `Error.StaleHandle`.
+pub fn Session.read_descriptor(s: Session, descriptor: DescriptorId, timeout: std.time.Duration) -> Vec<u8> needs { Central } fails { Error } {
+    if descriptor.session() != s.id { fail .StaleHandle }
+    Central.read_descriptor(descriptor, timeout)?
+}
+
+/// Writes a descriptor and waits for the peripheral's acknowledgement.
+///
+/// The limits and delivery guarantees of [[Session.write]] with `WithResponse` apply.
+pub fn Session.write_descriptor(s: Session, descriptor: DescriptorId, value: [u8], timeout: std.time.Duration) needs { Central } fails { Error } {
+    if descriptor.session() != s.id { fail .StaleHandle }
+    Central.write_descriptor(descriptor, value, timeout)?
 }
 
 /// A stream of notifications or indications. Release it with [[Subscription.close]].

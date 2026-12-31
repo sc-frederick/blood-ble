@@ -1,0 +1,95 @@
+namespace ble.bluez
+
+priv const HCI: str = "/org/bluez/hci0"
+priv const NEAR: str = "/org/bluez/hci0/dev_C0_00_00_00_00_02"
+
+priv fn near(extra: Vec<Property>) -> Object {
+    let properties: Vec<Property> = [Property { name: "Address", value: .Text("C0:00:00:00:00:02") }, Property { name: "Alias", value: .Text("C0-00-00-00-00-02") }]
+    for p in extra { properties.push(p.clone()) }
+    Object { path: NEAR, interfaces: [Interface { name: DEVICE, properties: move properties }, Interface { name: "org.example.Other", properties: [] }] }
+}
+
+priv fn rssi(n: i64) -> Property { Property { name: "RSSI", value: .Signed(n) } }
+
+priv fn change(properties: Vec<Property>, invalidated: Vec<str>) -> Signal {
+    .PropertiesChanged { path: NEAR, interface: DEVICE, changed: properties.clone(), invalidated: invalidated.clone() }
+}
+
+priv fn strength(o: Observed) -> Option<i64> { if o is .Seen(seen) { seen.rssi } else { .None } }
+
+test "a snapshot reports only devices with a signal strength" {
+    let known: Vec<Object> = []
+    assert seed(mut known, [near([])], HCI).is_empty()
+    assert known.len() == 1
+    let seen = seed(mut known, [near([rssi(-40)])], HCI)
+    assert seen.len() == 1 && strength(seen[0]) == .Some(-40)
+    assert known.len() == 1
+    assert seed(mut known, [near([rssi(-40)])], "/org/bluez/hci1").is_empty()
+    assert known.is_empty()
+}
+
+test "changes build on what is known" {
+    let known: Vec<Object> = []
+    let _ = observe(mut known, .InterfacesAdded(near([rssi(-40)])), HCI)
+    let data = Property { name: "ManufacturerData", value: .ByCompany([(1, [2])]) }
+    let .Seen(seen) = observe(mut known, change([data.clone()], []), HCI) else { assert false; return }
+    assert seen.rssi == .Some(-40)
+    // The alias BlueZ makes up from the address is not a name.
+    assert seen.name == .None
+    assert seen.manufacturer_data == [ble.ManufacturerData { company: 1, data: [2] }]
+    assert observe(mut known, change([], ["RSSI"]), HCI) == .Nothing
+    assert observe(mut known, change([Property { name: "Connected", value: .Flag(true) }], []), HCI) == .Nothing
+    let .Seen(later) = observe(mut known, change([data], []), HCI) else { assert false; return }
+    assert later.rssi == .None
+}
+
+test "a removed device is forgotten until it returns" {
+    let known: Vec<Object> = []
+    let _ = observe(mut known, .InterfacesAdded(near([rssi(-40)])), HCI)
+    let _ = observe(mut known, .InterfacesRemoved { path: NEAR, interfaces: [DEVICE] }, HCI)
+    assert known.is_empty()
+    assert observe(mut known, change([rssi(-1)], []), HCI) == .Nothing
+}
+
+test "a Classic device is reported once it also has a Low Energy side" {
+    let known: Vec<Object> = []
+    let device = near([rssi(-40)])
+    device.interfaces.push(Interface { name: BEARER_CLASSIC, properties: [] })
+    assert observe(mut known, .InterfacesAdded(device), HCI) == .Nothing
+    assert observe(mut known, .InterfacesAdded(Object { path: NEAR, interfaces: [Interface { name: BEARER_LE, properties: [] }] }), HCI) == .Nothing
+    assert strength(observe(mut known, change([rssi(-30)], []), HCI)) == .Some(-30)
+}
+
+test "undecodable details are unclear instead of missing" {
+    let known: Vec<Object> = []
+    assert observe(mut known, .InterfacesAdded(near([Property { name: "RSSI", value: .Text("strong") }])), HCI) == .Unclear
+    assert observe(mut known, .Unreadable, HCI) == .Unclear
+}
+
+priv fn powered(on: bool) -> Signal {
+    .PropertiesChanged { path: HCI, interface: ADAPTER, changed: [Property { name: "Powered", value: .Flag(on) }], invalidated: [] }
+}
+
+priv fn adapter(path: str, on: bool) -> Object {
+    Object { path: path.clone(), interfaces: [Interface { name: ADAPTER, properties: [
+        Property { name: "Address", value: .Text("02:00:00:00:00:01") }, Property { name: "Powered", value: .Flag(on) }] }] }
+}
+
+test "a scan ends with its adapter or the daemon" {
+    assert ends_scan(powered(false), HCI)
+    assert !ends_scan(powered(true), HCI)
+    assert !ends_scan(powered(false), "/org/bluez/hci1")
+    assert ends_scan(.InterfacesRemoved { path: HCI, interfaces: [ADAPTER] }, HCI)
+    assert !ends_scan(.InterfacesRemoved { path: NEAR, interfaces: [DEVICE] }, HCI)
+    assert ends_scan(.OwnerChanged { name: BLUEZ }, HCI)
+}
+
+test "a scan picks an adapter that is switched on" {
+    let both = [adapter("/org/bluez/hci0", false), adapter("/org/bluez/hci1", true)]
+    assert pick_adapter(both, .None)? == "/org/bluez/hci1"
+    assert pick_adapter(both, .Some(ble.AdapterId.from_raw("/org/bluez/hci1")))? == "/org/bluez/hci1"
+    for missing in ["/org/bluez/hci0", "/org/bluez/hci2"] {
+        assert (try pick_adapter(both, .Some(ble.AdapterId.from_raw(missing)))) is .Err(.NotReady { .. })
+    }
+    assert (try pick_adapter([adapter("/org/bluez/hci0", false)], .None)) is .Err(.NotReady { .. })
+}

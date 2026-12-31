@@ -1,0 +1,30 @@
+/// Deciding whether and when to try a connection again.
+namespace ble
+
+/// Growing delays between attempts. The application sleeps, so it can stop at any time.
+@derive(Copy, Eq, Show)
+pub struct Backoff { priv next_ns: i64, priv most_ns: i64 }
+
+/// Starts at `first` and doubles up to `most`.
+pub fn Backoff.new(first: std.time.Duration, most: std.time.Duration) -> Backoff {
+    let first_ns = if first.ns < 1 { 1 } else { first.ns }
+    Backoff { next_ns: first_ns, most_ns: if most.ns < first_ns { first_ns } else { most.ns } }
+}
+
+/// The delay before the next attempt.
+pub fn Backoff.next(mut b: Backoff) -> std.time.Duration {
+    let ns = b.next_ns
+    b.next_ns = if ns > b.most_ns / 2 { b.most_ns } else { ns * 2 }
+    std.time.nanos(ns.to_u64())
+}
+
+/// Reports whether connecting again later could succeed without anyone changing anything.
+///
+/// False for a device the system does not know, because it must be found with a scan first, and
+/// for refusals and cancellation.
+pub fn Error.is_transient(e: Error) -> bool {
+    match e {
+        .Unavailable { .. } | .NotReady { .. } | .NotConnected | .ConnectFailed { .. } | .Busy | .TimedOut | .StaleHandle => true
+        _ => false
+    }
+}

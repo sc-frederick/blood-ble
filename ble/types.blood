@@ -97,6 +97,26 @@ pub fn CharacteristicId.session(id: CharacteristicId) -> SessionId { id.session 
 /// The backend's position for this characteristic within its session.
 pub fn CharacteristicId.index(id: CharacteristicId) -> u64 { id.index }
 
+/// Names one descriptor instance within one session. It stops working when its session ends.
+@derive(Copy, Eq, Hash, Show)
+pub struct DescriptorId {
+    priv session: SessionId
+    priv index: u64
+}
+
+/// Builds the id of the descriptor at `index` in `session`. For backend authors.
+pub fn DescriptorId.new(session: SessionId, index: u64) -> DescriptorId { DescriptorId { session, index } }
+
+/// The session that issued this id.
+pub fn DescriptorId.session(id: DescriptorId) -> SessionId { id.session }
+
+/// The backend's position for this descriptor within its session.
+pub fn DescriptorId.index(id: DescriptorId) -> u64 { id.index }
+
+/// One descriptor of a characteristic, such as its description (`0x2901`).
+@derive(Copy, Eq, Show)
+pub struct Descriptor { pub id: DescriptorId, pub uuid: std.Uuid }
+
 /// Names one subscription. Never reused by any backend in the same process.
 @derive(Copy, Eq, Hash, Show)
 pub struct SubscriptionId { priv raw: u64 }

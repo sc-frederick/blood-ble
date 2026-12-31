@@ -92,6 +92,56 @@ CASES += [(f"never replays a write after {event}", {"writes": [REQUEST], "during
 CASES += [(f"ignores the late reply after {stop}", {"writes": [REQUEST, "0002:command:02"], "late": True},
            0, "stopped: true, applied: true, busy: true", 1, PROBE, "write_" + stop) for stop in ("timeout", "cancel")]
 
+BATTERY_UUID = '"0000180f-0000-1000-8000-00805f9b34fb"'
+NEAR = {"UUIDs": ["0000180f"], "RSSI": -50}
+CASES += [
+    ("scans with a filter, merges what it learns and scans again",
+     {"scan": {"slow_stop_ms": 200, "events": [
+         [50, "add", "02", {**NEAR, "Name": "Near", "TxPower": -4, "ManufacturerData": {"65535": [1, 2]}}],
+         [100, "add", "03", {**NEAR, "RSSI": -90}],
+         [150, "add", "04", {"RSSI": -50}],
+         [200, "add", "05", {"UUIDs": ["0000180f"]}],
+         [250, "change", "03", {"RSSI": -60}],
+         [300, "change", "04", {"ServiceData": {"0000180f": [9]}}],
+         [350, "change", "02", {"ManufacturerData": {"65535": [3]}}],
+         [400, "silence", "02"], [450, "remove", "02"], [500, "add", "06", {**NEAR, "classic": True}]]},
+      "filter": '{"DuplicateData":true,"RSSI":-70,"Transport":"le","UUIDs":[' + BATTERY_UUID + ']}'},
+     0, "second: Busy\n01 - -40 tx4 m65535=1.2\n02 Near -50 tx-4 m65535=1.2\n03 - -60\n04 - -50 s6159=9\n02 Near -50 tx-4 m65535=3\nthen: TimedOut\n"
+     "again: started\nagain: started\n", 0, PROBE, "scan"),
+    ("reports sightings it had no room for or could not decode",
+     {"scan": {"events": [[20, "add", "02", NEAR], [40, "add", "03", NEAR], [60, "add", "04", NEAR], [80, "change", "02", {"RSSI": -45}],
+                          [500, "change", "02", {"Broken": 1}]]},
+      "filter": '{"DuplicateData":true,"Transport":"le"}'},
+     0, "01 - -40 tx4 m65535=1.2\n02 - -45\nlost 2\nlost 1\nthen: TimedOut\n", 0, PROBE, "scan_all"),
+    ("stops a scan that BlueZ started too late", {"scan": {"slow_start_ms": 400}},
+     0, "first: TimedOut\nsecond: started\nmissing: NotReady\n", 0, PROBE, "scan_fail"),
+    ("reports a scan BlueZ refuses", {"scan": {"error": "org.bluez.Error.NotReady"}},
+     0, "first: NotReady\nsecond: NotReady\nmissing: NotReady\n", 0, PROBE, "scan_fail"),
+    ("wakes a task that waits for a sighting", {}, 0, "cancelled: true, closed: true\n", 0, PROBE, "scan_wait"),
+]
+CASES += [(f"ends a scan after {event}", {"scan": {"events": [[400, "add", "02", NEAR], [401, event]]}}, 0,
+           "01 - -40 tx4 m65535=1.2\n02 - -50\nthen: StaleHandle\n", 0, PROBE, "scan_all") for event in ("power_off", "adapter_removed", "restart")]
+
+LINK = "read: 57\nattached: false, read: StaleHandle\n"
+for bearer in (False, True):
+    via = "org.bluez.Bearer.LE1" if bearer else "org.bluez.Device1"
+    down = {"connected": False, "bearer": bearer, "via": via}
+    CASES += [
+        (f"connects and disconnects through {via}", {**down, "link": {}}, 0, LINK * 2 + "disconnect: NotConnected\nunknown: DeviceNotFound\n", 2, PROBE, "connect"),
+        (f"gives up a connection that takes too long through {via}", {**down, "link": {"hang": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ]
+down = {"connected": False}
+CASES += [
+    ("gives up a cancelled connection and refuses a second attempt", {**down, "link": {"hang": True}, "linked": 0}, 0, "connect: stopped, second: Busy\n", 0, PROBE, "connect_cancel"),
+    ("gives up a connection whose services never resolve", {**down, "link": {"never_resolves": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ("reports a device that does not answer", {**down, "link": {"error": "org.bluez.Error.Failed"}, "linked": 0}, 0, "connect: ConnectFailed\n", 0, PROBE, "connect_fail"),
+    ("leaves a connection alone when joining it fails", {"connected": True, "resolve_after_ms": 60000, "linked": 1}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ("shares a connection between sessions", {**down, "link": {}, "linked": 1}, 0, "attached: true\n", 0, PROBE, "connect_shared"),
+    ("reads and writes descriptors", {"descriptors": [[1], [2], [3]], "values": [[0], [0]], "writes_seen": ["0010:0:0708"]}, 0,
+     "10497: 1\n10497: 2\n10497: 3\nnow: 8\nlong: true\n", 4, PROBE, "descriptors"),
+    ("reports a descriptor that needs pairing", {"descriptors": [[1]], "error": "org.bluez.Error.NotPermitted"}, 1, "NotPermitted", 1, PROBE, "descriptors"),
+]
+
 
 def start_daemon(tmp, max_rules=None):
     config = os.path.join(tmp, "bus.conf")
@@ -138,6 +188,31 @@ def run_case(case):
     allowed = {"GetManagedObjects", "ReadValue"}
     if notifies:
         allowed.update(("StartNotify", "StopNotify"))
+    scans = bool(args) and args[0].startswith("scan")
+    if scans:
+        allowed.update(("SetDiscoveryFilter", "StartDiscovery", "StopDiscovery"))
+        if any(count > 6 for count in rules):
+            return name, f"match rules leaked: {rules}"
+        rules = []
+        # The last listing comes after the scans, except in probes that end with one.
+        left = [int(line[9:]) for line in lines if line.startswith("scanners=")][-1]
+        if args[0] in ("scan_fail", "scan_wait") and left:
+            return name, "a scan was left running"
+        filters = [line[7:] for line in lines if line.startswith("filter=")]
+        if scenario.get("filter", filters[0]) != filters[0]:
+            return name, f"unexpected filter: {filters[0]}"
+    if args and args[0].startswith("connect"):
+        allowed.update(("Connect", "Disconnect"))
+        linked = [int(line[7:]) for line in lines if line.startswith("linked=")][-1]
+        if scenario.get("linked", linked) != linked:
+            return name, "a connection was left behind" if linked else "a connection was dropped"
+        used = {line[4:] for line in lines if line.startswith("via=")}
+        if scenario.get("via") and used != {scenario["via"]}:
+            return name, f"unexpected interface: {used}"
+    if scenario and "writes_seen" in scenario:
+        allowed.add("WriteValue")
+        if [line[6:] for line in lines if line.startswith("write=")] != scenario["writes_seen"]:
+            return name, "unexpected descriptor writes"
     if scenario and "writes" in scenario:
         allowed.add("WriteValue")
         writes = [line[6:] for line in lines if line.startswith("write=")]
@@ -148,7 +223,7 @@ def run_case(case):
     stress = args in (["stress"], ["stream"], ["stream_churn"])
     if notifies and notifiers[-1] != 0:
         return name, f"notification sessions leaked: {notifiers[-20:]}"
-    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 4) for count in rules) or (stress and rules[-1] != 0):
+    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 8 if args and args[0] in ("connect_cancel", "connect_shared") else 4) for count in rules) or (stress and rules[-1] != 0):
         return name, f"match rules leaked: {rules[-20:]}"
     if args == ["parallel"] and not 390 < int(output.split("took: ")[1]) < 700:
         return name, f"reads did not overlap:\n{output}"

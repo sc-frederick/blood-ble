@@ -54,11 +54,11 @@ test "link loss stales the session and blocks attaching" {
         defer session.close()
         let level = session.services()?[0].characteristics[0].id
         assert session.is_attached()
-        Control.disconnect(ADDRESS)
+        Control.lose_link(ADDRESS)
         assert !session.is_attached()
         assert (try session.read(level, soon())) == .Err(.StaleHandle)
         assert (try ble.Central.attach(id(), soon())) == .Err(.NotConnected)
-        Control.reconnect(ADDRESS)
+        Control.restore_link(ADDRESS)
         assert !session.is_attached()
         assert (try session.read(level, soon())) == .Err(.StaleHandle)
         let next = ble.attach(id(), soon())?
@@ -164,8 +164,8 @@ test "values that arrived before link loss can still be taken" {
         let stream = session.subscribe(notifying(session)?, 4, soon())?
         defer stream.close()
         Control.notify(ADDRESS, ble.uuid16(0x2a1b), [1])
-        Control.disconnect(ADDRESS)
-        Control.reconnect(ADDRESS)
+        Control.lose_link(ADDRESS)
+        Control.restore_link(ADDRESS)
         assert !Control.notify(ADDRESS, ble.uuid16(0x2a1b), [2])
         assert stream.next(soon())? == [1]
         assert (try stream.next(soon())) == .Err(.StaleHandle)
@@ -214,7 +214,7 @@ test "waiting calls end when their device answers, sends, disconnects or closes"
             let read = fork { try ble.Central.read(level, long) }
             let value = fork { try ble.Central.next(stream, long) }
             std.tasks.fiber_sleep(1_000_000_000)
-            Control.disconnect(ADDRESS)
+            Control.lose_link(ADDRESS)
             (read.join_ok(), value.join_ok())
         }
         assert lost_read == .Err(.StaleHandle)
@@ -336,8 +336,8 @@ test "stalled writes time out, cancel or end with the session and never replay" 
         let result = scope {
             let pending = fork { try ble.Central.write(c, [3], .WithResponse, long) }
             std.tasks.fiber_sleep(1_000_000_000)
-            Control.disconnect(ADDRESS)
-            Control.reconnect(ADDRESS)
+            Control.lose_link(ADDRESS)
+            Control.restore_link(ADDRESS)
             Control.resume(ADDRESS)
             pending.join_ok()
         }
@@ -368,5 +368,125 @@ test "closing a different session cannot extend a stalled write past its timeout
         }
         assert result is .Err(.TimedOut)
         assert Control.take_writes().is_empty()
+    }
+}
+
+/// Three devices that are not connected: two thermometers, one without a name, and one that hides.
+priv fn neighbours() -> Vec<Peripheral> {
+    let thermometer: Vec<Service> = [Service { uuid: ble.uuid16(0x1809), characteristics: [
+        Characteristic { uuid: ble.uuid16(0x2a1c), descriptors: [Descriptor { uuid: ble.uuid16(0x2901), value: [79, 107] }] },
+        Characteristic { uuid: ble.uuid16(0x2a1d), descriptors: [Descriptor { uuid: ble.uuid16(0x2901) }, Descriptor { uuid: ble.uuid16(0x2904), value: [4] }] },
+    ] }]
+    [
+        Peripheral { address: ADDRESS, name: .Some("Thermo A"), link: .Disconnected, services: move thermometer },
+        Peripheral { address: "C0:00:00:00:00:02", link: .Disconnected, rssi: -90, connectable: false },
+        Peripheral { address: "C0:00:00:00:00:03", link: .Disconnected, advertising: false },
+    ]
+}
+
+test "a scan reports devices in range, then new sightings" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        let scan = ble.scan(ble.ScanFilter {}, 8, soon())?
+        defer scan.close()
+        let first = scan.next(soon())?
+        assert first.device == id()
+        assert first.name == .Some("Thermo A")
+        assert first.services == [ble.uuid16(0x1809)]
+        assert scan.next(soon())?.rssi == .Some(-90)
+        assert (try scan.next(std.time.nanos(0))) == .Err(.TimedOut)
+        assert Control.advertise("C0:00:00:00:00:03", -30)
+        assert scan.next(soon())?.address == "C0:00:00:00:00:03"
+    }
+}
+
+test "a scan applies its filter to every sighting" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        let scan = ble.scan(ble.ScanFilter { name_prefix: .Some("Thermo"), min_rssi: .Some(-60) }, 8, soon())?
+        defer scan.close()
+        assert scan.next(soon())?.device == id()
+        assert !Control.advertise(ADDRESS, -61)
+        assert !Control.advertise("C0:00:00:00:00:02", -20)
+        assert Control.advertise(ADDRESS, -59)
+    }
+}
+
+test "an adapter has one scan at a time" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        let first = ble.Central.start_scan(ble.ScanFilter {}, 8, soon())?
+        assert (try ble.Central.start_scan(ble.ScanFilter {}, 8, soon())) == .Err(.Busy)
+        ble.Central.stop_scan(first)
+        assert Control.open_scans() == 0
+        assert (try ble.Central.next_sighting(first, soon())) == .Err(.StaleHandle)
+        let second = ble.Central.start_scan(ble.ScanFilter {}, 8, soon())?
+        assert second != first
+        Control.interrupt_scan()
+        // What was seen before the end can still be taken.
+        assert ble.Central.next_sighting(second, soon())?.device == id()
+        assert ble.Central.next_sighting(second, soon())?.rssi == .Some(-90)
+        assert (try ble.Central.next_sighting(second, soon())) == .Err(.StaleHandle)
+        ble.Central.stop_scan(second)
+    }
+}
+
+test "a scan refuses an adapter that does not exist" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        let filter = ble.ScanFilter { adapter: .Some(ble.AdapterId.from_raw("sim1")) }
+        assert (try ble.Central.start_scan(filter, 8, soon())) is .Err(.NotReady { .. })
+    }
+}
+
+test "connecting attaches, and disconnecting ends every session" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        assert (try ble.Central.attach(id(), soon())) == .Err(.NotConnected)
+        let first = ble.connect(id(), soon())?
+        defer first.close()
+        let second = ble.connect(id(), soon())?
+        defer second.close()
+        assert Control.open_sessions() == 2
+        ble.disconnect(id(), soon())?
+        assert !first.is_attached() && !second.is_attached()
+        assert !Control.is_connected(ADDRESS)
+        assert (try ble.disconnect(id(), soon())) == .Err(.NotConnected)
+    }
+}
+
+test "failed connections leave nothing behind and can be tried again" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        Control.fail_next_connect(.Busy)
+        assert (try ble.Central.connect(id(), soon())) == .Err(.Busy)
+        assert !Control.is_connected(ADDRESS)
+        assert (try ble.Central.connect(ble.DeviceId.from_raw("C0:00:00:00:00:02"), soon())) is .Err(.ConnectFailed { .. })
+        assert (try ble.Central.connect(ble.DeviceId.from_raw("nowhere"), soon())) == .Err(.DeviceNotFound)
+        let session = ble.connect(id(), soon())?
+        session.close()
+        assert Control.is_connected(ADDRESS)
+    }
+}
+
+@tag("vm") test "a silent device keeps a connection attempt waiting until its timeout" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(neighbours()) } {
+        Control.stall(ADDRESS)
+        assert (try ble.Central.connect(id(), soon())) == .Err(.TimedOut)
+        assert !Control.is_connected(ADDRESS)
+    }
+}
+
+test "descriptors belong to their characteristic and keep what is written" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        let session = ble.connect(id(), soon())?
+        defer session.close()
+        let characteristics = session.services()?[0].characteristics
+        let first = session.descriptors(characteristics[0].id)?
+        let second = session.descriptors(characteristics[1].id)?
+        assert first.len() == 1 && second.len() == 2
+        assert session.read_descriptor(first[0].id, soon())? == [79, 107]
+        assert session.read_descriptor(second[1].id, soon())? == [4]
+        session.write_descriptor(second[0].id, [1, 2], soon())?
+        assert session.read_descriptor(second[0].id, soon())? == [1, 2]
+        assert session.read_descriptor(first[0].id, soon())? == [79, 107]
+        assert (try session.write_descriptor(first[0].id, Vec.filled<u8>(513, 0), soon())) == .Err(.InvalidValueLength)
+        Control.lose_link(ADDRESS)
+        assert (try session.read_descriptor(first[0].id, soon())) == .Err(.StaleHandle)
+        assert (try session.descriptors(characteristics[0].id)) == .Err(.StaleHandle)
     }
 }

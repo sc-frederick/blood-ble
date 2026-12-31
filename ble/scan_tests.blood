@@ -1,0 +1,52 @@
+namespace ble
+
+priv fn seen(address: str, rssi: i64) -> Advertisement {
+    Advertisement { device: DeviceId.from_raw(address), address: address.clone(), name: .Some("Thermo 12"), rssi: .Some(rssi), services: [uuid16(0x1809)] }
+}
+
+test "every condition of a filter must hold" {
+    let ad = seen("C0:00:00:00:00:0A", -60)
+    assert ScanFilter {}.matches(ad)
+    assert ScanFilter { address: .Some("c0:00:00:00:00:0a"), name_prefix: .Some("Thermo"), min_rssi: .Some(-60), services: [uuid16(0x180f), uuid16(0x1809)] }.matches(ad)
+    for wrong in [
+        ScanFilter { address: .Some("C0:00:00:00:00:0B") },
+        ScanFilter { name_prefix: .Some("thermo") },
+        ScanFilter { min_rssi: .Some(-59) },
+        ScanFilter { services: [uuid16(0x180f)] },
+    ] { assert !wrong.matches(ad) }
+}
+
+test "missing details do not match a condition on them" {
+    let bare = Advertisement { device: DeviceId.from_raw("x"), address: "x" }
+    assert !ScanFilter { name_prefix: .Some("") }.matches(bare)
+    assert !ScanFilter { min_rssi: .Some(-127) }.matches(bare)
+    assert ScanFilter {}.matches(bare)
+}
+
+test "service data counts as having the service" {
+    let ad = Advertisement { device: DeviceId.from_raw("x"), address: "x", service_data: [ServiceData { service: uuid16(0x1809), data: [1] }] }
+    assert ScanFilter { services: [uuid16(0x1809)] }.matches(ad)
+}
+
+test "a device waits once with its latest sighting" {
+    let s = Sightings.new(ScanFilter {}, 2)
+    assert s.push(seen("a", -50))
+    assert s.push(seen("b", -50))
+    assert s.push(seen("a", -40))
+    assert s.take()? == .Some(seen("a", -40))
+    assert s.take()? == .Some(seen("b", -50))
+    assert s.take()? == .None
+}
+
+test "devices that do not fit are counted and reported once" {
+    let s = Sightings.new(ScanFilter {}, 1)
+    for name in ["a", "b", "c"] { s.push(seen(name, -50)) }
+    assert s.take()? == .Some(seen("a", -50))
+    s.push(seen("d", -50))
+    assert (try s.take()) == .Err(.Overflow { lost: 3 })
+    assert s.take()? == .None
+    s.push(seen("d", -50))
+    s.close()
+    assert s.take()? == .Some(seen("d", -50))
+    assert (try s.take()) == .Err(.StaleHandle)
+}

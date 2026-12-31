@@ -1,0 +1,12 @@
+namespace ble
+
+test "delays double up to the limit" {
+    let b = Backoff.new(std.time.millis(100), std.time.millis(350))
+    assert [b.next().ns / 1_000_000 for _ in 0..5] == [100, 200, 350, 350, 350]
+}
+
+test "odd limits still give a usable delay" {
+    let b = Backoff.new(std.time.nanos(0), std.time.nanos(0))
+    assert b.next().ns == 1
+    assert b.next().ns == 1
+}

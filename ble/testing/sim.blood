@@ -1,11 +1,15 @@
 /// A deterministic in-memory `ble.Central` with scripted peripherals and failures.
 namespace ble.testing
 
+/// One simulated descriptor. It can be read and written.
+pub struct Descriptor { pub uuid: std.Uuid, pub value: Vec<u8> = [] }
+
 /// One simulated characteristic.
 pub struct Characteristic {
     pub uuid: std.Uuid
     pub value: Vec<u8> = []
     pub properties: ble.Properties = ble.Properties { read: true }
+    pub descriptors: Vec<Descriptor> = []
 }
 
 /// One simulated service.
@@ -20,6 +24,15 @@ pub struct Peripheral {
     pub name: Option<str> = .None
     pub link: ble.Link = .LowEnergy
     pub services: Vec<Service> = []
+    /// Whether a new scan sees the device while it is not connected.
+    pub advertising: bool = true
+    /// Whether the device accepts connections.
+    pub connectable: bool = true
+    /// Signal strength in dBm, as a new scan reports it.
+    pub rssi: i64 = -60
+    pub tx_power: Option<i64> = .None
+    pub manufacturer_data: Vec<ble.ManufacturerData> = []
+    pub service_data: Vec<ble.ServiceData> = []
 }
 
 /// A write accepted by a simulated peripheral, including writes to write-only characteristics.
@@ -33,17 +46,23 @@ pub struct Write {
 /// Changes a running simulation from a test.
 pub shareable service Control {
     /// Drops the device's connection and ends its sessions, as real link loss does.
-    fn disconnect(address: str)
+    fn lose_link(address: str)
     /// Connects the device over Low Energy. Sessions that ended stay ended.
-    fn reconnect(address: str)
-    /// Makes the next read fail with `error`. Queued failures are used in order.
+    fn restore_link(address: str)
+    /// Lets a running scan see the device again. Reports whether the scan accepted it.
+    fn advertise(address: str, rssi: i64) -> bool
+    /// Ends a running scan, as when Bluetooth is switched off.
+    fn interrupt_scan()
+    /// Makes the next connection attempt fail with `error`. Queued failures are used in order.
+    fn fail_next_connect(error: ble.Error)
+    /// Makes the next read of a characteristic or descriptor fail with `error`. Queued failures are used in order.
     fn fail_next_read(error: ble.Error)
-    /// Rejects the next valid write before changing the value. Failures are used in order.
+    /// Rejects the next valid write to a characteristic or descriptor before changing the value. Failures are used in order.
     fn fail_next_write(error: ble.Error)
-    /// Returns all successful writes in order and clears the record.
+    /// Returns all successful writes to characteristics in order and clears the record.
     fn take_writes() -> Vec<Write>
-    /// Makes the device stop answering. Attaching, reading, writing and subscribing then wait until
-    /// [[resume]], their timeout, cancellation or a disconnect.
+    /// Makes the device stop answering. Connecting, attaching, reading, writing and subscribing then
+    /// wait until [[resume]], their timeout, cancellation or link loss.
     fn stall(address: str)
     /// Lets the device answer again, including the operations already waiting.
     fn resume(address: str)
@@ -52,6 +71,8 @@ pub shareable service Control {
     fn notify(address: str, characteristic: std.Uuid, value: [u8]) -> bool
     /// Counts subscriptions that are still receiving.
     fn open_subscriptions() -> u64
+    /// Counts scans that are still running.
+    fn open_scans() -> u64
     /// Counts sessions that are still attached.
     fn open_sessions() -> u64
     /// Reports whether the device has a connection.
@@ -61,6 +82,8 @@ pub shareable service Control {
 @derive(Copy)
 priv struct SimSession { id: ble.SessionId, peripheral: u64 }
 
+priv struct SimScan { id: ble.ScanId, sightings: ble.Sightings }
+
 priv struct SimSubscription { id: ble.SubscriptionId, session: ble.SessionId, peripheral: u64, index: u64, inbox: ble.Inbox }
 
 /// What a blocked operation waits for.
@@ -69,6 +92,7 @@ priv enum Until {
     Attach { peripheral: u64 }
     Answers { session: ble.SessionId }
     Arrival { subscription: ble.SubscriptionId }
+    Sighting { scan: ble.ScanId }
 }
 
 priv struct Waiter { ticket: u64, until: Until, bell: std.sync.Sink<bool> }
@@ -84,6 +108,8 @@ priv struct World {
     waiters: Vec<Waiter>
     last_ticket: u64 = 0
     sessions: Vec<SimSession> = []
+    scans: Vec<SimScan> = []
+    connect_failures: std.VecDeque<ble.Error>
     read_failures: std.VecDeque<ble.Error>
     write_failures: std.VecDeque<ble.Error>
     writes: Vec<Write> = []
@@ -95,6 +121,7 @@ priv fn world_new(move peripherals: Vec<Peripheral>) -> std.sync.Shared<std.sync
     std.sync.Shared.new_mutex<World>(World {
         peripherals: move peripherals
         waiters: Vec.new_linear<Waiter>()
+        connect_failures: std.VecDeque.new<ble.Error>()
         read_failures: std.VecDeque.new<ble.Error>()
         write_failures: std.VecDeque.new<ble.Error>()
     })
@@ -189,6 +216,133 @@ priv fn World.attach(mut w: World, device: ble.DeviceId, bell: std.sync.Channel<
     let id = ble.SessionId.fresh()
     w.sessions.push(SimSession { id, peripheral: at })
     .Done(id)
+}
+
+/// Connects if needed, then attaches. A stalled device keeps the attempt waiting.
+priv fn World.connect(mut w: World, device: ble.DeviceId, bell: std.sync.Channel<bool>) -> Step<ble.SessionId> fails { ble.Error } {
+    let .Some(at) = w.find(device.raw()) else { fail .DeviceNotFound }
+    if !w.peripherals[at].link.is_attachable() {
+        if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Attach { peripheral: at }, bell) } }
+        if w.connect_failures.pop_front() is .Some(error) { fail error.clone() }
+        if !w.peripherals[at].connectable { fail .ConnectFailed { detail: "the simulated device accepts no connections" } }
+        w.peripherals[at].link = .LowEnergy
+    }
+    w.attach(device, bell)?
+}
+
+priv fn World.disconnect(mut w: World, device: ble.DeviceId) fails { ble.Error } {
+    let .Some(at) = w.find(device.raw()) else { fail .DeviceNotFound }
+    if !w.peripherals[at].link.is_attachable() { fail .NotConnected }
+    w.lose_link(device.raw())
+}
+
+priv fn World.start_scan(mut w: World, filter: ble.ScanFilter, capacity: u64) -> ble.ScanId fails { ble.Error } {
+    if filter.adapter is .Some(adapter) { if adapter.raw() != ADAPTER { fail .NotReady { detail: "there is no such adapter" } } }
+    for s in w.scans { if !s.sightings.is_closed() { fail .Busy } }
+    let id = ble.ScanId.fresh()
+    let sightings = ble.Sightings.new(filter, capacity)
+    for p in w.peripherals {
+        if p.advertising && !p.link.is_attachable() { sightings.push(advertisement(p, p.rssi)) }
+    }
+    w.scans.push(SimScan { id, sightings: move sightings })
+    id
+}
+
+priv fn advertisement(p: Peripheral, rssi: i64) -> ble.Advertisement {
+    ble.Advertisement {
+        device: ble.DeviceId.from_raw(p.address)
+        address: p.address.clone()
+        name: p.name.clone()
+        rssi: .Some(rssi)
+        tx_power: p.tx_power
+        services: [s.uuid for s in p.services]
+        manufacturer_data: p.manufacturer_data.clone()
+        service_data: p.service_data.clone()
+    }
+}
+
+priv fn World.advertise(mut w: World, address: str, rssi: i64) -> bool {
+    let .Some(at) = w.find(address) else { return false }
+    let accepted = false
+    for s in 0..w.scans.len() {
+        if w.scans[s].sightings.push(advertisement(w.peripherals[at], rssi)) {
+            w.ring(.Sighting { scan: w.scans[s].id })
+            accepted = true
+        }
+    }
+    accepted
+}
+
+priv fn World.next_sighting(mut w: World, scan: ble.ScanId, bell: std.sync.Channel<bool>) -> Step<ble.Advertisement> fails { ble.Error } {
+    for at in 0..w.scans.len() {
+        if w.scans[at].id == scan {
+            if w.scans[at].sightings.take()? is .Some(seen) { return .Done(seen) }
+            return .Wait { ticket: w.enlist(.Sighting { scan }, bell) }
+        }
+    }
+    fail .StaleHandle
+}
+
+priv fn World.interrupt_scan(mut w: World) {
+    for at in 0..w.scans.len() {
+        w.scans[at].sightings.close()
+        w.ring(.Sighting { scan: w.scans[at].id })
+    }
+}
+
+priv fn World.stop_scan(mut w: World, scan: ble.ScanId) {
+    w.scans.retain { s => s.id != scan }
+    w.ring(.Sighting { scan })
+}
+
+/// Lists descriptors with the flat index that [[World.descriptor_at]] resolves.
+priv fn World.descriptors(w: World, id: ble.CharacteristicId) -> Vec<ble.Descriptor> fails { ble.Error } {
+    let at = w.peripheral_of(id.session())?
+    let _ = w.position(at, id.index())?
+    let out: Vec<ble.Descriptor> = []
+    let characteristic: u64 = 0
+    let index: u64 = 0
+    for s in w.peripherals[at].services {
+        for c in s.characteristics {
+            for d in c.descriptors {
+                if characteristic == id.index() { out.push(ble.Descriptor { id: ble.DescriptorId.new(id.session(), index), uuid: d.uuid }) }
+                index += 1
+            }
+            characteristic += 1
+        }
+    }
+    out
+}
+
+/// The service, characteristic and descriptor positions behind an id.
+priv fn World.descriptor_at(w: World, peripheral: u64, index: u64) -> (u64, u64, u64) fails { ble.Error } {
+    let remaining = index
+    for s in 0..w.peripherals[peripheral].services.len() {
+        for c in 0..w.peripherals[peripheral].services[s].characteristics.len() {
+            let count = w.peripherals[peripheral].services[s].characteristics[c].descriptors.len()
+            if remaining < count { return (s, c, remaining) }
+            remaining -= count
+        }
+    }
+    fail .StaleHandle
+}
+
+priv fn World.read_descriptor(mut w: World, id: ble.DescriptorId, bell: std.sync.Channel<bool>) -> Step<Vec<u8>> fails { ble.Error } {
+    let at = w.peripheral_of(id.session())?
+    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { session: id.session() }, bell) } }
+    if w.read_failures.pop_front() is .Some(error) { fail error.clone() }
+    let (s, c, d) = w.descriptor_at(at, id.index())?
+    .Done(w.peripherals[at].services[s].characteristics[c].descriptors[d].value.clone())
+}
+
+priv fn World.write_descriptor(mut w: World, id: ble.DescriptorId, value: [u8], bell: std.sync.Channel<bool>) -> Step<()> fails { ble.Error } {
+    let at = w.peripheral_of(id.session())?
+    let (s, c, d) = w.descriptor_at(at, id.index())?
+    if value.len() > 512 { fail .InvalidValueLength }
+    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { session: id.session() }, bell) } }
+    if w.write_failures.pop_front() is .Some(error) { fail error.clone() }
+    w.peripherals[at].services[s].characteristics[c].descriptors[d].value = value.to_vec()
+    .Done(())
 }
 
 priv fn World.services(w: World, session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
@@ -322,7 +476,7 @@ priv fn World.resume(mut w: World, address: str) {
     w.ring(.Attach { peripheral: at })
 }
 
-priv fn World.disconnect(mut w: World, address: str) {
+priv fn World.lose_link(mut w: World, address: str) {
     let .Some(at) = w.find(address) else { return }
     w.peripherals[at].link = .Disconnected
     let s: u64 = 0
@@ -333,7 +487,7 @@ priv fn World.disconnect(mut w: World, address: str) {
     w.ring(.Attach { peripheral: at })
 }
 
-priv fn World.reconnect(mut w: World, address: str) {
+priv fn World.restore_link(mut w: World, address: str) {
     let .Some(at) = w.find(address) else { return }
     w.peripherals[at].link = .LowEnergy
 }
@@ -409,10 +563,66 @@ priv fn next(world: std.sync.Shared<std.sync.Mutex<World>>, subscription: ble.Su
     fail .Cancelled
 }
 
+priv fn connect(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
+    let bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move bell)
+    while !std.tasks.scope_cancelled() {
+        let step = std.sync.Shared.with_mutex(world) { mut w => w.connect(device, bell)? }
+        match move step {
+            .Done(value) => return value
+            .Wait { ticket } => wait(world, bell, ticket, until)?
+        }
+    }
+    fail .Cancelled
+}
+
+priv fn next_sighting(world: std.sync.Shared<std.sync.Mutex<World>>, scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
+    let bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move bell)
+    while !std.tasks.scope_cancelled() {
+        let step = std.sync.Shared.with_mutex(world) { mut w => w.next_sighting(scan, bell)? }
+        match move step {
+            .Done(value) => return value
+            .Wait { ticket } => wait(world, bell, ticket, until)?
+        }
+    }
+    fail .Cancelled
+}
+
+priv fn read_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.DescriptorId, timeout: std.time.Duration) -> Vec<u8> needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
+    let bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move bell)
+    while !std.tasks.scope_cancelled() {
+        let step = std.sync.Shared.with_mutex(world) { mut w => w.read_descriptor(id, bell)? }
+        match move step {
+            .Done(value) => return value
+            .Wait { ticket } => wait(world, bell, ticket, until)?
+        }
+    }
+    fail .Cancelled
+}
+
+priv fn write_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.DescriptorId, value: [u8], timeout: std.time.Duration) needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
+    let bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move bell)
+    while !std.tasks.scope_cancelled() {
+        let step = std.sync.Shared.with_mutex(world) { mut w => w.write_descriptor(id, value, bell)? }
+        match move step {
+            .Done(_) => return
+            .Wait { ticket } => wait(world, bell, ticket, until)?
+        }
+    }
+    fail .Cancelled
+}
+
 /// Simulates one powered adapter and `peripherals`. Each `provide` starts from fresh state.
 ///
-/// Operations finish at once, except on a device stopped with [[Control.stall]] and in `next` while
-/// nothing has arrived. Those wait as they would on a real device.
+/// Operations finish at once, except on a device stopped with [[Control.stall]] and in `next` and
+/// `next_sighting` while nothing has arrived. Those wait as they would on a real device.
 ///
 /// Provide `std.sys.Clock.Fixed` for tests that never wait. For tests that do, provide
 /// `std.tasks.SimClock`, whose time is virtual, so a timeout costs no real time. Add
@@ -431,6 +641,30 @@ pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control needs { s
     }
     fn attach(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
         ble.testing.attach(world, device, timeout)?
+    }
+    fn connect(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
+        ble.testing.connect(world, device, timeout)?
+    }
+    fn disconnect(device: ble.DeviceId, _timeout: std.time.Duration) fails { ble.Error } {
+        std.sync.Shared.with_mutex(world) { mut w => w.disconnect(device)? }
+    }
+    fn start_scan(filter: ble.ScanFilter, capacity: u64, _timeout: std.time.Duration) -> ble.ScanId fails { ble.Error } {
+        std.sync.Shared.with_mutex(world) { mut w => w.start_scan(filter, capacity)? }
+    }
+    fn next_sighting(scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement fails { ble.Error } {
+        ble.testing.next_sighting(world, scan, timeout)?
+    }
+    fn stop_scan(scan: ble.ScanId) {
+        std.sync.Shared.with_mutex(world) { mut w => w.stop_scan(scan) }
+    }
+    fn descriptors(characteristic: ble.CharacteristicId) -> Vec<ble.Descriptor> fails { ble.Error } {
+        std.sync.Shared.with_mutex(world) { mut w => w.descriptors(characteristic)? }
+    }
+    fn read_descriptor(descriptor: ble.DescriptorId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
+        ble.testing.read_descriptor(world, descriptor, timeout)?
+    }
+    fn write_descriptor(descriptor: ble.DescriptorId, value: [u8], timeout: std.time.Duration) fails { ble.Error } {
+        ble.testing.write_descriptor(world, descriptor, value, timeout)?
     }
     fn services(session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
         std.sync.Shared.with_mutex(world) { mut w => w.services(session)? }
@@ -456,11 +690,23 @@ pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control needs { s
     fn detach(session: ble.SessionId) {
         std.sync.Shared.with_mutex(world) { mut w => w.detach(session) }
     }
-    fn disconnect(address: str) {
-        std.sync.Shared.with_mutex(world) { mut w => w.disconnect(address) }
+    fn lose_link(address: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.lose_link(address) }
     }
-    fn reconnect(address: str) {
-        std.sync.Shared.with_mutex(world) { mut w => w.reconnect(address) }
+    fn restore_link(address: str) {
+        std.sync.Shared.with_mutex(world) { mut w => w.restore_link(address) }
+    }
+    fn advertise(address: str, rssi: i64) -> bool {
+        std.sync.Shared.with_mutex(world) { mut w => w.advertise(address, rssi) }
+    }
+    fn interrupt_scan() {
+        std.sync.Shared.with_mutex(world) { mut w => w.interrupt_scan() }
+    }
+    fn fail_next_connect(error: ble.Error) {
+        std.sync.Shared.with_mutex(world) { mut w => w.connect_failures.push_back(error.clone()) }
+    }
+    fn open_scans() -> u64 {
+        std.sync.Shared.with_mutex(world) { mut w => w.scans.filter { s => !s.sightings.is_closed() }.len() }
     }
     fn fail_next_read(error: ble.Error) {
         std.sync.Shared.with_mutex(world) { mut w => w.read_failures.push_back(error.clone()) }
