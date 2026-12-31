@@ -163,7 +163,11 @@ priv fn Desk.run(mut d: Desk, words: Vec<str>) -> str needs { ble.Central, std.s
         }
         "read_many" => {
             let id = d.find(words[1])?.id
-            tally(std.tasks.par_map([n for n in 0..number(words[2])?.to_u64()], { _: u64 => (try ble.Central.read(id, std.time.seconds(20))).is_ok() }))
+            // Counts the reads that returned the value in words[3], or any value without it.
+            let wanted: Option<Vec<u8>> = if words.len() > 3 { .Some(bytes_of(words[3])?) } else { .None }
+            tally(std.tasks.par_map([n for n in 0..number(words[2])?.to_u64()], { _: u64 =>
+                match try ble.Central.read(id, std.time.seconds(20)) { .Ok(value) => wanted.is_none() || wanted == .Some(value), .Err(_) => false }
+            }))
         }
         "remember" => { d.old = .Some(d.find(words[1])?.id); "remembered" }
         "read_old" => {
