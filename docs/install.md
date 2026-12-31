@@ -1,6 +1,6 @@
 # Install
 
-Use blood-ble in your own Blood project. These steps were run in a new project on Ubuntu 24.04 x86-64 with Blood 0.0.28 and Clang 18.
+Use blood-ble in your own Blood project. These steps were run in a new project, from a local clone of the repository, on Ubuntu 24.04 x86-64 with Blood 0.0.28 and Clang 18.
 
 ## Requirements
 
@@ -13,19 +13,23 @@ Tests need libsystemd too if the project depends on `ble.bluez`, but never a Blu
 
 ## Add the packages
 
-The repository holds three packages, so add each one by its path. Replace `OWNER` with the account that hosts this repository, and `v0.1.0` with the version you want. No version is tagged yet. Until one is, use a full commit hash in place of the tag.
+The repository holds three packages, so add each one by its path. [Releases](https://github.com/sc-frederick/blood-ble/releases) lists the versions. Use the same one for all three.
 
 ```sh
 blood new app
 cd app
-blood pkg add github:OWNER/blood-ble@v0.1.0 --path ble
-blood pkg add github:OWNER/blood-ble@v0.1.0 --path ble/bluez --name ble.bluez --caps Clock,Net --allow-ffi
-blood pkg add github:OWNER/blood-ble@v0.1.0 --path ble/testing --name ble.testing --caps Clock --test
+blood pkg add github:sc-frederick/blood-ble@v0.1.0 --path ble
+blood pkg add github:sc-frederick/blood-ble@v0.1.0 --path ble/bluez --name ble.bluez --caps Clock,Net --allow-ffi
+blood pkg add github:sc-frederick/blood-ble@v0.1.0 --path ble/testing --name ble.testing --caps Clock --test
 ```
 
 `--name` is required for the last two, because the package name differs from the folder name. `--caps` and `--allow-ffi` approve what each package needs. The simulator uses a clock. The Linux backend uses a clock, waits on the D-Bus socket and calls libsystemd, but makes no network connections. If a later version needs more, `blood pkg add` lists it and changes nothing.
 
 Commit `package.lock`. It pins each package to a commit and a content hash.
+
+## Upgrade
+
+Change the tag of every blood-ble package in `package.blood`, then run `blood pkg lock`. Read the [changelog](../CHANGELOG.md) first. Before 1.0, a new minor version such as 0.2.0 can break your code. A patch version such as 0.1.1 does not.
 
 ## Write a program
 
@@ -57,7 +61,7 @@ pub fn main() -> u8 {
             0
         } catch {
             std.sys.IoError { .. } => 1
-            e => { std.sys.Stdio.eprintln("app: $e"); 1 }
+            e => { std.sys.Stdio.eprintln("app: ${e.message()}"); 1 }
         }
     }
 }
@@ -110,4 +114,8 @@ Package {
 
 Run `blood pkg lock` once, then `blood check` and `blood test`. The lock step downloads `verify`, a package from the Blood repository that the library's own tests use. Projects that add the packages from Git do not download it.
 
-To fetch from a clone through a `file://` URL instead, set `BLOOD_PKG_ALLOW_LOCAL=1`. Blood otherwise refuses it, because `ble.bluez` and `ble.testing` depend on `ble` in the same repository.
+To fetch from a clone as if it were published, name a commit and set `BLOOD_PKG_ALLOW_LOCAL=1`. Blood otherwise refuses it, because `ble.bluez` and `ble.testing` depend on `ble` in the same repository.
+
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood pkg add file:///path/to/blood-ble --rev COMMIT --path ble
+```

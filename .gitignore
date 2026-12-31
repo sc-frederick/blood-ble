@@ -12,3 +12,5 @@ out/
 *.btsnoop
 *.sqlite
 *.sqlite3
+.claude/
+__pycache__/

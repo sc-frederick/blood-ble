@@ -8,6 +8,7 @@ command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 mode=--dev
 [ "${1:-}" != --release ] || mode=--release
 
+tools/version.sh
 blood check
 blood lint
 mkdir -p out

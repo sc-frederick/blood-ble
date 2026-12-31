@@ -30,6 +30,7 @@
   - On 5.88, giving up a connection attempt to such a device takes effect when BlueZ finishes the attempt, and only if the application is still using the backend. Until then `connect` can fail with `Busy`, even if the Classic connection has ended. This took 31 seconds in one test. `disconnect` may time out if the device has a random address.
   - Before 5.88, `connect` cannot add a Low Energy connection beside a Classic one. It fails, or returns a session on the Classic connection if BlueZ does not show the two separately. Either way it leaves the Classic one alone. BlueZ also chooses the transport there, so for a device that supports both, `connect` can end up trying Classic and fail. `disconnect` ends both, or times out if BlueZ runs with experimental features.
 - If a device answers at the very moment an attempt is given up, BlueZ can report the attempt as cancelled and connect anyway. The library cannot see that, so the link can stay up until something disconnects it. A later `connect` normally joins it.
+- BlueZ 5.64 (Ubuntu 22.04) can rarely go on scanning after the program that asked for it has stopped or ended. This failed in 2 of about 50 test runs, once after the program had been killed. It was never seen on newer versions.
 - BlueZ does not say why a connection failed beyond a short text, or whether a read failed because the device is not paired. Such a read can end in `TimedOut` or `StaleHandle`.
 - A service that changes during a connection ends the session, but this has only been tested with the fake BlueZ.
 - Cancelling a read or write stops the wait. BlueZ or the peripheral may still finish the operation.
@@ -39,8 +40,7 @@
 
 ## Next
 
-1. **Release.** Publish the repository, run CI, choose a version and tag it.
-2. **Arm64.** Run on real hardware, such as a Raspberry Pi 5 with the test board on USB. It has been tested only in emulation.
-3. **More systems.** Try real devices with a BlueZ other than 5.88, and with experimental features off. The [tests with a virtual radio](../tests/bluez/README.md) already cover versions 5.64 to 5.88.
+1. **Arm64.** Run on real hardware, such as a Raspberry Pi 5 with the test board on USB. It has been tested only in emulation.
+2. **More systems.** Try real devices with a BlueZ other than 5.88, and with experimental features off. The [tests with a virtual radio](../tests/bluez/README.md) already cover versions 5.64 to 5.88.
 
 The simulator, the fake BlueZ and the examples grow with each step.
