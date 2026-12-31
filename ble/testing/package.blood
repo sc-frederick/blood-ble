@@ -2,7 +2,7 @@
 /// `.Clock` is for timeouts. Tests can provide a fixed or virtual clock.
 Package {
     name: "ble.testing"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     caps: [.Clock]
     deps: [Dep { name: "ble", caps: [] }]

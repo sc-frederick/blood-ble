@@ -23,11 +23,14 @@ pub fn Backoff.next(mut b: Backoff) -> std.time.Duration {
 /// Reports whether connecting again later could succeed, for example once the device is in range or
 /// Bluetooth is switched on.
 ///
-/// False for a device the system does not know, because it must be found with a scan first, and
-/// for refusals and cancellation.
+/// BlueZ can report ATT error 0x0E when the link drops, so this returns true for that code.
+/// The peripheral can also return it. Check the device state before repeating a write.
+///
+/// False for other refusals, cancellation and a device that must be found with a scan first.
 pub fn Error.is_transient(e: Error) -> bool {
     match e {
         .Unavailable { .. } | .NotReady { .. } | .NotConnected | .ConnectFailed { .. } | .Busy | .TimedOut | .StaleHandle => true
+        .Rejected { code: 0x0e } => true
         _ => false
     }
 }

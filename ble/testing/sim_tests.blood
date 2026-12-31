@@ -277,6 +277,19 @@ test "writes address a single instance and record the bytes and mode in order" {
     }
 }
 
+test "a possible link loss permits reconnecting without replaying the write" {
+    provide { std.sys.Clock.Fixed, Sim(writable()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let request = session.services()?[1].characteristics[0].id
+        Control.fail_next_write(.Rejected { code: 0x0e })
+        let result = try session.write(request, [1], .WithResponse, soon())
+        assert result is .Err(.Rejected { code: 0x0e })
+        assert match result { .Err(error) => error.is_transient(), .Ok(_) => false }
+        assert Control.take_writes().is_empty()
+    }
+}
+
 test "invalid modes, ids and expired deadlines never write or consume scripted failures" {
     provide { std.sys.Clock.Fixed, Sim(writable()) } {
         let session = ble.attach(id(), soon())?

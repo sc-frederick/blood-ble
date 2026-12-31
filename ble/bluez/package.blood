@@ -5,7 +5,7 @@
 /// package makes no network connections.
 Package {
     name: "ble.bluez"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     caps: [.Clock, .Net]
     deps: [Dep { name: "ble", caps: [] }]

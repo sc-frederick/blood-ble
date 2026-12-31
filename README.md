@@ -98,6 +98,8 @@ Use `fork` for calls that should wait at the same time. `std.tasks.par_map` runs
 
 Every operation fails with `ble.Error`. Match on the cases you can handle and show `error.message()` for the rest. If the device answers with an error code of its own, you get `Rejected { code }`.
 
+BlueZ can report `Rejected { code: 0x0e }` when the link drops or when the device returns the ATT code “Unlikely Error”. For this code, `is_transient()` returns true so you can try reconnecting. Check whether a write took effect before repeating it.
+
 A session ends if the device disconnects, and its ids then fail with `StaleHandle`, even after a reconnect. The library never pairs a device. If a characteristic needs encryption and the device is not paired, BlueZ may not answer a read and may drop the link. Pair the device with your system's Bluetooth settings first.
 
 ## Packages

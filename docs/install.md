@@ -18,9 +18,9 @@ The repository holds three packages, so add each one by its path. [Releases](htt
 ```sh
 blood new app
 cd app
-blood pkg add github:sc-frederick/blood-ble@v0.1.0 --path ble
-blood pkg add github:sc-frederick/blood-ble@v0.1.0 --path ble/bluez --name ble.bluez --caps Clock,Net --allow-ffi
-blood pkg add github:sc-frederick/blood-ble@v0.1.0 --path ble/testing --name ble.testing --caps Clock --test
+blood pkg add github:sc-frederick/blood-ble@v0.1.1 --path ble
+blood pkg add github:sc-frederick/blood-ble@v0.1.1 --path ble/bluez --name ble.bluez --caps Clock,Net --allow-ffi
+blood pkg add github:sc-frederick/blood-ble@v0.1.1 --path ble/testing --name ble.testing --caps Clock --test
 ```
 
 `--name` is required for the last two, because the package name differs from the folder name. `--caps` and `--allow-ffi` approve what each package needs. The simulator uses a clock. The Linux backend uses a clock, waits on the D-Bus socket and calls libsystemd, but makes no network connections. If a later version needs more, `blood pkg add` lists it and changes nothing.

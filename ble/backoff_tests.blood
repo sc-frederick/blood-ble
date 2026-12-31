@@ -19,3 +19,10 @@ test "only failures that can pass are transient" {
         assert !e.is_transient()
     }
 }
+
+test "only ATT unlikely error can also mean a lost link" {
+    for code in 0..256 {
+        let error = Error.Rejected { code: code.to_u8() }
+        assert error.is_transient() == (code == 0x0e)
+    }
+}
