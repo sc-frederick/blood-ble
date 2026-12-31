@@ -114,6 +114,10 @@ def nearby_object(name):
 
 
 held = []
+# The connection of a program that forges signals, once one is needed.
+forger = None
+# The client that made the last call.
+client = None
 # Devices that scan events have added, by the last byte of their address.
 nearby = {}
 scanners = set()
@@ -137,6 +141,27 @@ def changed(interface, name, value, path=DEVICE):
 
 def removed(path, interface):
     emit("/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", "(oas)", path, [interface])
+
+
+def forge(client, path, member_interface, member, signature, *args):
+    """Sends `client` a signal from a connection that is not BlueZ, as any program on the bus can."""
+    global forger
+    if not forger:
+        forger = Gio.DBusConnection.new_for_address_sync(
+            os.environ["DBUS_SYSTEM_BUS_ADDRESS"],
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    forger.emit_signal(client, path, member_interface, member, GLib.Variant(signature, args))
+    # Once the bus has answered this, it has passed the signal on.
+    forger.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId", None, None, 0, -1, None)
+
+
+def forge_loss(client):
+    down = {"Connected": GLib.Variant("b", False)}
+    properties = "org.freedesktop.DBus.Properties"
+    forge(client, "/x", properties, "PropertiesChanged", "(i)", 1)  # Not decodable.
+    forge(client, DEVICE, properties, "PropertiesChanged", "(sa{sv}as)", "org.bluez.Device1", down, [])
+    forge(client, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", "(oas)", DEVICE, ["org.bluez.Device1"])
+    forge(client, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", "(sss)", "org.bluez", ":1.0", "")
 
 
 def notify(path, value):
@@ -177,6 +202,9 @@ def start_notify(sender, path, call):
     if scenario.get("hang_notify"):
         held.append(call)
         return
+    if scenario.get("forge_value"):
+        forge(sender, path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)",
+              "org.bluez.GattCharacteristic1", {"Value": GLib.Variant("ay", [66])}, [])
     values = list(range(1, scenario.get("burst", 0) + 1))
     # The first value overtakes the reply, as can happen when the peripheral sends at once.
     for value in values[:1]:
@@ -214,6 +242,12 @@ def act(event):
     elif event == "notify_off":
         for _, path in notifiers:
             changed("org.bluez.GattCharacteristic1", "Notifying", False, path=path)
+    elif event == "forged":
+        forge_loss(client)
+    elif event == "backlog":
+        for level in range(3000):
+            emit(DEVICE, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)", "org.bluez.Device1", {"RSSI": GLib.Variant("n", -level % 100)}, [])
+        act("link_loss")
     elif event == "unrelated":
         changed("org.bluez.Device1", "Connected", False, path=DEVICE[:-1] + "2")
         changed("org.bluez.Bearer.BREDR1", "Connected", False)
@@ -494,7 +528,8 @@ def on_descriptor(path, method, args, call):
 
 
 def on_call(_bus, sender, path, interface, method, args, call):
-    global reads
+    global reads, client
+    client = sender
     if path == ADAPTER or interface.endswith(("Device1", "LE1", "Descriptor1")):
         log.write(method + "\n")
         if path == ADAPTER:
@@ -527,7 +562,7 @@ def on_call(_bus, sender, path, interface, method, args, call):
         else:
             call.return_dbus_error("org.bluez.Error.Failed", "No notify session started")
     elif scenario.get("error"):
-        call.return_dbus_error(scenario["error"], "scripted failure")
+        call.return_dbus_error(scenario["error"], scenario.get("message", "scripted failure"))
     elif method == "StartNotify":
         start_notify(sender, path, call)
     elif scenario.get("hang") or path[-4:] == scenario.get("hang_at"):

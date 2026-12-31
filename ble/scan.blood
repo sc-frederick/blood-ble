@@ -35,7 +35,7 @@ pub struct ServiceData { pub service: std.Uuid, pub data: Vec<u8> }
 /// Backends merge what a device has sent so far, so a field can come from an earlier packet than
 /// the one that caused this report.
 @derive(Eq, Show)
-pub struct Advertisement {
+pub struct Sighting {
     pub device: DeviceId
     pub address: str
     pub name: Option<str> = .None
@@ -50,7 +50,7 @@ pub struct Advertisement {
 }
 
 /// Reports whether `seen` satisfies every condition apart from the adapter.
-pub fn ScanFilter.matches(f: ScanFilter, seen: Advertisement) -> bool {
+pub fn ScanFilter.matches(f: ScanFilter, seen: Sighting) -> bool {
     if f.address is .Some(address) {
         if !std.text.eq_ignore_ascii_case(address, seen.address) { return false }
     }
@@ -75,7 +75,7 @@ pub fn ScanFilter.matches(f: ScanFilter, seen: Advertisement) -> bool {
 /// `Error.Overflow` after the devices before the gap.
 pub struct Sightings {
     priv filter: ScanFilter
-    priv waiting: Vec<Advertisement>
+    priv waiting: Vec<Sighting>
     priv capacity: u64
     priv lost: u64
     priv closed: bool
@@ -87,7 +87,7 @@ pub fn Sightings.new(filter: ScanFilter, capacity: u64) -> Sightings {
 }
 
 /// Adds a sighting if it matches the filter. Reports whether a waiting application should look.
-pub fn Sightings.push(mut s: Sightings, move seen: Advertisement) -> bool {
+pub fn Sightings.push(mut s: Sightings, move seen: Sighting) -> bool {
     if s.closed || !s.filter.matches(seen) { return false }
     for at in 0..s.waiting.len() {
         if s.waiting[at].device == seen.device {
@@ -105,12 +105,13 @@ pub fn Sightings.lose(mut s: Sightings) { if !s.closed { s.lost += 1 } }
 /// Accepts no more sightings. Those already received can still be taken.
 pub fn Sightings.close(mut s: Sightings) { s.closed = true }
 
+/// Reports whether the scan has ended. Sightings may still be waiting.
 pub fn Sightings.is_closed(s: Sightings) -> bool { s.closed }
 
 /// Takes the device that has waited longest, or returns `.None` if the application has to wait.
 ///
 /// Fails with `Error.Overflow` at a gap, and with `Error.StaleHandle` once a closed scan is empty.
-pub fn Sightings.take(mut s: Sightings) -> Option<Advertisement> fails { Error } {
+pub fn Sightings.take(mut s: Sightings) -> Option<Sighting> fails { Error } {
     if !s.waiting.is_empty() {
         if (try s.waiting.remove(0)) is .Ok(seen) { return .Some(seen) }
     }

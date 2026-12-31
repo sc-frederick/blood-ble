@@ -45,6 +45,8 @@ test "levels are one byte from 0 to 100" (seed: u64, mut tape: std.Tape) {
     let byte = tape.pick(256).to_u8()
     let decoded = try decode_level([byte])
     assert decoded.is_ok() == (byte <= 100)
+    assert (try decode_level([100])) == .Ok(100)
+    assert (try decode_level([101])).is_err()
     assert (try decode_level([])).is_err()
     assert (try decode_level([byte, byte])).is_err()
 }

@@ -11,16 +11,15 @@ priv fn list_nearby(filter: ble.ScanFilter, time: std.time.Duration) needs { ble
     while true {
         let left = end.saturating_sub(std.sys.Clock.now())
         if left == 0 { return }
-        match try scan.next(std.time.nanos(left)) {
-            .Ok(seen) => {
-                if known.contains(seen.device) { continue }
-                known.push(seen.device.clone())
-                std.sys.Stdio.write_out("${seen.address}  ${seen.rssi ?? 0} dBm  ${seen.name.clone() ?? "(no name)"}\n")?
-            }
-            .Err(.TimedOut) => return
-            .Err(.Overflow { .. }) => {}  // Those devices will be seen again.
-            .Err(error) => fail error
+        let seen = scan.next(std.time.nanos(left)) catch {
+            ble.Error.TimedOut => return
+            ble.Error.Overflow { .. } => continue  // Those devices will be seen again.
+            e => fail e
         }
+        if known.contains(seen.device) { continue }
+        known.push(seen.device.clone())
+        let signal = if seen.rssi is .Some(rssi) { "$rssi" } else { "?" }
+        std.sys.Stdio.write_out("${seen.address}  $signal dBm  ${seen.name.clone() ?? "(no name)"}\n")?
     }
 }
 
@@ -33,7 +32,7 @@ pub fn main() -> u8 {
             0
         } catch {
             std.sys.IoError { .. } => 1
-            e => { std.sys.Stdio.eprintln("nearby: $e"); 1 }
+            e => { std.sys.Stdio.eprintln("nearby: ${e.message()}"); 1 }
         }
     }
 }

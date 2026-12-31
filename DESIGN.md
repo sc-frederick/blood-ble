@@ -1,12 +1,12 @@
 # Bluetooth Low Energy central for Blood
 
-`blood-ble` lets a Linux app act as a Bluetooth Low Energy central. An app can find a peripheral, connect to it, and read, write or subscribe to its GATT characteristics. The first release targets Linux and BlueZ. The scope excludes Bluetooth Classic, audio, peripheral mode, mobile backends and vendor-specific commands.
+`blood-ble` lets a Linux app act as a Bluetooth Low Energy central. An app can find a peripheral, connect to it, and read, write or subscribe to its GATT characteristics. It runs on Linux with BlueZ. The scope excludes Bluetooth Classic, audio, peripheral mode, mobile backends and vendor-specific commands.
 
 | Package | Responsibility |
 | --- | --- |
 | `ble` | Public Blood types, operations, events, cancellation, deadlines and errors. No platform dependencies. |
 | `ble.bluez` | Linux implementation using the system D-Bus and BlueZ. Keep native handles and all foreign calls here. |
-| `ble.testing` | Deterministic fake peripheral, virtual clock and scripted connection failures. Runs without Bluetooth hardware. |
+| `ble.testing` | Simulated peripherals with scripted failures. Works with Blood's virtual clock and needs no Bluetooth hardware. |
 
 **Backends are layers.** `ble.Central` is a Blood `service`. `ble.bluez.Live` and `ble.testing.Sim` are layers that implement it. A library or application function declares `needs { ble.Central }`, and the program's entry chooses the backend. A new platform adds a package without changing `ble` or its users.
 
@@ -26,7 +26,7 @@ The backend also tracks each match rule until the bus answers. The bus counts id
 
 **Writes have an explicit mode.** Both backends check the characteristic flags and the 512-byte attribute limit ([Bluetooth Core Specification, Vol 3, Part F](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/attribute-protocol--att-.html), §3.2.9). A Write Command must fit in one ATT packet, so its payload is limited to the MTU minus three bytes for the opcode and handle (§3.4.5.3). The backend uses the MTU in the session snapshot or the LE minimum of 23 bytes. It never splits a command or changes the requested mode.
 
-The BlueZ backend checks for pending link changes, resolves the characteristic and sends one `WriteValue` call under the same lock. It passes the bytes and a `type` option of `request` or `command`. Both wait for a D-Bus reply. Only a request gets a response from the peripheral. BlueZ handles any long write procedure for a request.
+The peripheral acts on a write before its reply arrives, so the BlueZ backend first makes sure that no earlier signal is waiting. It asks the bus a question, and the answer comes after everything the bus had sent before. The backend then resolves the characteristic and sends one `WriteValue` call under one lock. It passes the bytes and a `type` option of `request` or `command`. Both wait for a D-Bus reply. Only a request gets a response from the peripheral. BlueZ handles any long write procedure for a request.
 
 A disconnect can race with delivery after the final check. BlueZ has no atomic operation to check a session id and write. Cancelling or timing out removes the waiter, and a late reply cannot complete another call. A failure after sending leaves the effect uncertain, so the backend never replays a write.
 
@@ -42,29 +42,20 @@ Each scan starts discovery on a bus connection of its own, and closing that conn
 
 **Connecting undoes itself.** BlueZ continues to connect after its caller gives up. If `connect` fails, times out or is cancelled after it asked for a connection, it asks BlueZ to disconnect, unless another session in the same backend uses the device. BlueZ may never answer a cancelled `Connect`, so its answer to the `Disconnect` ends the attempt, and the next `connect` waits for that. Only a disconnect of every link can cancel an attempt. If the device also has a Classic connection, the backend instead waits for the attempt to finish and then drops only the Low Energy link. BlueZ 5.88 can go on with such an attempt even after the Classic connection drops and a `Disconnect` succeeds. The next `connect` can then fail with `Busy`, and the backend undoes the connection if the old attempt succeeds. If the device was already connected, a failure leaves it alone. Reconnecting is left to the application, with `ble.Backoff` for the delays and `Error.is_transient` to tell which failures can pass.
 
+**Only BlueZ's signals count.** Any program on the system bus can address a signal to the backend's connection, whatever its match rules say. BlueZ and the bus only broadcast theirs, and the bus checks the sender of a broadcast against the rules. The backend therefore ignores every signal addressed to it directly.
+
 **A narrow foreign boundary.** Only `ble/bluez/sd_bus.blood` calls C. It exchanges ordinary Blood values with the rest of the package. Turning BlueZ's objects into `ble` values is pure code.
 
 **Transport detection.** BlueZ's `Device1.Connected` covers Low Energy and Classic together. When BlueZ exposes its per-transport `Bearer` interfaces, the backend uses them to tell the two apart. It connects through them only if BlueZ also shows `Connectable`, which arrived in 5.88. In 5.85 these interfaces are experimental. They have no properties unless experimental features are on, and even then their methods never answer. It disconnects through `Device1`, because BlueZ 5.88 ignores a bearer disconnect for a device with a random address. If the device also has a Classic connection, it uses the bearer interface instead, to leave that connection alone. Without them, a random address proves Low Energy and anything else is reported as `Link.Unspecified`.
 
 [Upstream limitations](docs/upstream.md) lists the compiler problems this design works around.
 
-## Public behavior
+## Scope decisions
 
-This section describes the first release. The [roadmap](docs/roadmap.md) says which parts exist.
+- UUIDs alone do not identify a characteristic, because several can share one. Lookups return every match, and operations take ids that belong to one connection.
+- Closing a session leaves the device connected. Disconnecting is a separate, explicit call, because it drops the device for every program that uses it.
+- The application decides when to reconnect and what is safe to repeat. The library never repeats a write.
+- Values that do not fit in a buffer are counted and reported as `Overflow`, never dropped silently.
+- A refusal that BlueZ reports becomes `NotPermitted`. If a device needs pairing, BlueZ may instead not answer or may drop the link, which gives `TimedOut` or `StaleHandle`.
 
-1. List available adapters and known devices. Support an optional time-limited LE scan with service filters. Recheck matches locally because BlueZ can combine filters from multiple clients.
-2. Attach to an existing connection or request one. Wait for service discovery to finish before giving the caller a usable session. Return an actionable error if pairing or permission is required. Leave pairing to the OS initially.
-3. Enumerate services and characteristics, including their properties and instance identities. A UUID alone can match multiple characteristics. Expose opaque handles scoped to a connection.
-4. Read bytes, write with or without a response, and subscribe to a bounded stream of owned byte buffers. Surface an explicit error on overflow. Losing data silently would make reliable history sync impossible.
-5. Release only the caller's subscriptions and scan sessions on cancellation. Closing a session must not disconnect an already connected device. Make physical disconnect explicit because BlueZ can drop every profile on that device.
-6. On link loss or a BlueZ restart, invalidate all affected handles and wake pending callers. Let the application choose when to reconnect and which operations are safe to repeat. Never automatically replay a write whose result is unknown.
-
-Reference contracts come from [BlueZ GATT](https://bluez.readthedocs.io/en/latest/gatt-api/), [adapter](https://bluez.readthedocs.io/en/latest/adapter-api/) and [device](https://bluez.readthedocs.io/en/latest/device-api/) interfaces. Pin the first experiment to [Blood v0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) so a compiler update cannot silently change the result.
-
-## First milestone (done)
-
-The example app should work with any paired peripheral exposing the standard Battery Service. Select a device, wait for service resolution, find service `180F`, read characteristic `2A19`, validate the percentage and exit without disturbing the existing connection. A successful battery read proves the basic binding, but leaves asynchronous traffic untested.
-
-This milestone is done. See the [hardware results](docs/hardware-testing.md#results).
-
-The [roadmap](docs/roadmap.md) tracks what followed.
+The BlueZ behavior relied on here is described in its [GATT](https://bluez.readthedocs.io/en/latest/gatt-api/), [adapter](https://bluez.readthedocs.io/en/latest/adapter-api/) and [device](https://bluez.readthedocs.io/en/latest/device-api/) interfaces, and in [what we observed](tests/hardware/OBSERVATIONS.md). The [roadmap](docs/roadmap.md) lists what is missing.

@@ -1,7 +1,7 @@
 /// Only the fake exports this path. Never select a real device for a write probe.
 namespace bus_probe
 
-priv fn probe_write(probe: str) -> u8 needs { ble.Central, std.sys.Stdio, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+priv fn probe_write(probe: str) -> u8 needs { ble.Central, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
     let timeout = std.time.seconds(3)
     let session = ble.attach(ble.DeviceId.from_raw("/test/write_peripheral"), timeout)?
     defer session.close()
@@ -21,6 +21,7 @@ priv fn probe_write(probe: str) -> u8 needs { ble.Central, std.sys.Stdio, std.ta
             let .Err(.InvalidValueLength) = try session.write(id, Vec.filled<u8>(62, 1), .WithoutResponse, timeout) else { return 1 }
             let .Err(.InvalidValueLength) = try session.write(id, Vec.filled<u8>(513, 1), .WithResponse, timeout) else { return 1 }
             let .Err(.TimedOut) = try session.write(id, bytes, .WithResponse, std.time.nanos(0)) else { return 1 }
+            let .Err(.TimedOut) = try session.read(id, std.time.nanos(0)) else { return 1 }
             std.sys.Stdio.write_out("writes verified\n")?
         }
         "write_command" => session.write(id, bytes, .WithoutResponse, timeout)?
@@ -29,6 +30,13 @@ priv fn probe_write(probe: str) -> u8 needs { ble.Central, std.sys.Stdio, std.ta
             let .Err(.StaleHandle) = try session.write(id, bytes, .WithResponse, timeout) else { return 1 }
             let again = try session.write(id, bytes, .WithoutResponse, timeout)
             std.sys.Stdio.write_out("stale: ${again is .Err(.StaleHandle)}\n")?
+        }
+        "write_backlog" => {
+            // The read makes the fake queue thousands of signals and then drop the link. Nobody handles them.
+            let _ = session.read(id, timeout)?
+            std.sys.Clock.sleep(std.time.millis(1500))
+            let late = try session.write(id, bytes, .WithoutResponse, std.time.seconds(10))
+            std.sys.Stdio.write_out("stale: ${late is .Err(.StaleHandle)}\n")?
         }
         "write_overlap" => {
             let stream = session.subscribe(id, 1, timeout)?

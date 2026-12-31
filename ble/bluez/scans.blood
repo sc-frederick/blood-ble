@@ -46,7 +46,7 @@ priv fn ends_scan(signal: Signal, adapter: str) -> bool {
 @derive(Eq, Show)
 priv enum Observed {
     Nothing
-    Seen(ble.Advertisement)
+    Seen(ble.Sighting)
     /// A device may have been seen, but the signal could not be decoded.
     Unclear
 }
@@ -119,7 +119,7 @@ priv fn position_of(objects: Vec<Object>, path: str) -> Option<u64> {
 /// Describes `device`. A device that BlueZ reports as Classic-only is left out.
 priv fn sighting(device: Object) -> Observed {
     if is_classic_only(device) { return .Nothing }
-    match try parse_advertisement(device) {
+    match try parse_sighting(device) {
         .Ok(.Some(seen)) => .Seen(seen)
         .Ok(.None) => .Nothing
         .Err(_) => .Unclear

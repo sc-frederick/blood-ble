@@ -451,7 +451,7 @@ pub fn main() -> u8 {
             provide { ble.bluez.Live } {
                 match probe {
                     "lifetime" => probe_lifetime()?
-                    "write" | "write_request" | "write_command" | "write_loss" | "write_overlap" | "write_timeout" | "write_cancel" => probe_write(probe)?
+                    "write" | "write_request" | "write_command" | "write_loss" | "write_backlog" | "write_overlap" | "write_timeout" | "write_cancel" => probe_write(probe)?
                     "parallel" => probe_parallel()?
                     "cancel" => probe_cancel()?
                     "stress" => probe_stress()?

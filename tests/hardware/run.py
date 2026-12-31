@@ -234,7 +234,7 @@ class Suite:
         self.fails("reports a denied write", ("write", DENIED, "00", "request", 5000), "NotPermitted")
         self.board.send("behave", characteristic="value", read_error=0x81)
         took, ok, got = self.probe("read", VALUE, 5000)
-        self.check("reports an application error", not ok and "0x81" in got, got)
+        self.check("reports an application error", not ok and "Rejected { code: 129 }" in got, got)
         self.board.send("behave", characteristic="value", delay_ms=1500)
         self.fails("times out on a slow read", ("read", VALUE, 300), "TimedOut", (300, 400))
         self.expect("reads another value after it", ("read", TWIN, 10000), b"A".hex())

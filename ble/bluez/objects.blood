@@ -173,7 +173,7 @@ priv fn has_signal_strength(device: Object) -> bool {
     if device.interface(DEVICE) is .Some(i) { i.get("RSSI").is_some() } else { false }
 }
 
-priv fn parse_advertisement(o: Object) -> Option<ble.Advertisement> fails { ble.Error } {
+priv fn parse_sighting(o: Object) -> Option<ble.Sighting> fails { ble.Error } {
     let .Some(i) = o.interface(DEVICE) else { return .None }
     let manufacturer_data: Vec<ble.ManufacturerData> = match i.get("ManufacturerData") {
         .Some(.ByCompany(items)) => [ble.ManufacturerData { company, data: data.clone() } for (company, data) in items]
@@ -186,7 +186,7 @@ priv fn parse_advertisement(o: Object) -> Option<ble.Advertisement> fails { ble.
         .None => {}
         _ => fail wrong_type(i.name, "ServiceData")
     }
-    .Some(ble.Advertisement {
+    .Some(ble.Sighting {
         device: ble.DeviceId.from_raw(o.path)
         address: i.require_text("Address")?
         // `Alias` is never missing. BlueZ makes one up from the address, which would hide that the
@@ -330,6 +330,13 @@ priv fn connect_error(error: ble.Error) -> ble.Error {
     }
 }
 
+/// The ATT error code in BlueZ's message. BlueZ reports codes it has no error name for only as text.
+priv fn att_code(detail: str) -> Option<u8> {
+    let digits = std.text.strip_prefix(detail, "Operation failed with ATT error: 0x") catch { std.NotFound => return .None }
+    let bytes = std.text.from_hex(digits) catch { std.Malformed { .. } => return .None }
+    if bytes.len() == 1 { .Some(bytes[0]) } else { .None }
+}
+
 /// Maps a D-Bus error reply to a `ble.Error`.
 priv fn map_error(name: str, detail: str) -> ble.Error {
     match name {
@@ -341,6 +348,10 @@ priv fn map_error(name: str, detail: str) -> ble.Error {
         "org.bluez.Error.InProgress" => .Busy
         "org.bluez.Error.NotSupported" => .Unsupported { detail: detail.clone() }
         "org.bluez.Error.NotPermitted" | "org.bluez.Error.NotAuthorized" => .NotPermitted { detail: detail.clone() }
+        "org.bluez.Error.Failed" => match att_code(detail) {
+            .Some(code) => .Rejected { code }
+            .None => .Backend { code: name.clone(), detail: detail.clone() }
+        }
         "org.freedesktop.DBus.Error.AccessDenied" => .AccessDenied { detail: detail.clone() }
         "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" => .Unavailable { detail: detail.clone() }
         // BlueZ removes attribute objects when a device goes away, so its methods stop existing.

@@ -1,7 +1,7 @@
 namespace ble
 
-priv fn seen(address: str, rssi: i64) -> Advertisement {
-    Advertisement { device: DeviceId.from_raw(address), address: address.clone(), name: .Some("Thermo 12"), rssi: .Some(rssi), services: [uuid16(0x1809)] }
+priv fn seen(address: str, rssi: i64) -> Sighting {
+    Sighting { device: DeviceId.from_raw(address), address: address.clone(), name: .Some("Thermo 12"), rssi: .Some(rssi), services: [uuid16(0x1809)] }
 }
 
 test "every condition of a filter must hold" {
@@ -17,14 +17,14 @@ test "every condition of a filter must hold" {
 }
 
 test "missing details do not match a condition on them" {
-    let bare = Advertisement { device: DeviceId.from_raw("x"), address: "x" }
+    let bare = Sighting { device: DeviceId.from_raw("x"), address: "x" }
     assert !ScanFilter { name_prefix: .Some("") }.matches(bare)
     assert !ScanFilter { min_rssi: .Some(-127) }.matches(bare)
     assert ScanFilter {}.matches(bare)
 }
 
 test "service data counts as having the service" {
-    let ad = Advertisement { device: DeviceId.from_raw("x"), address: "x", service_data: [ServiceData { service: uuid16(0x1809), data: [1] }] }
+    let ad = Sighting { device: DeviceId.from_raw("x"), address: "x", service_data: [ServiceData { service: uuid16(0x1809), data: [1] }] }
     assert ScanFilter { services: [uuid16(0x1809)] }.matches(ad)
 }
 

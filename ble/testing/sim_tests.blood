@@ -569,7 +569,7 @@ test "a sighting carries everything the device advertises, and connected devices
     provide { std.sys.Clock.Fixed, Sim([beacon, Peripheral { address: "C0:00:00:00:00:02" }]) } {
         let scan = ble.scan(ble.ScanFilter {}, 8, soon())?
         defer scan.close()
-        assert scan.next(soon())? == ble.Advertisement {
+        assert scan.next(soon())? == ble.Sighting {
             device: id(), address: ADDRESS, name: .Some("Beacon"), rssi: .Some(-42), tx_power: .Some(4)
             manufacturer_data: [ble.ManufacturerData { company: 65535, data: [1] }]
             service_data: [ble.ServiceData { service: ble.uuid16(0x1809), data: [2] }]
@@ -584,5 +584,30 @@ test "disconnecting one device leaves sessions on others alone" {
         defer other.close()
         ble.disconnect(id(), soon())?
         assert other.is_attached()
+    }
+}
+
+test "a timeout of zero asks nothing of the device" {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let characteristics = session.services()?[0].characteristics
+        let level = characteristics[0].id
+        let changes = session.subscribe(characteristics[2].id, 4, soon())?
+        defer changes.close()
+        for none in [std.time.seconds(0), std.time.seconds(-5)] {
+            assert (try session.read(level, none)) == .Err(.TimedOut)
+            assert (try ble.Central.attach(id(), none)) == .Err(.TimedOut)
+            assert (try ble.Central.connect(id(), none)) == .Err(.TimedOut)
+            assert (try ble.Central.subscribe(level, 1, none)) == .Err(.TimedOut)
+            assert (try ble.Central.start_scan(ble.ScanFilter {}, 1, none)) == .Err(.TimedOut)
+            assert (try ble.disconnect(id(), none)) == .Err(.TimedOut)
+            // Taking what has arrived already needs no time.
+            assert (try changes.next(none)) == .Err(.TimedOut)
+            assert Control.notify(ADDRESS, ble.uuid16(0x2a1b), [7])
+            assert changes.next(none)? == [7]
+        }
+        assert Control.open_sessions() == 1
+        assert Control.is_connected(ADDRESS)
     }
 }

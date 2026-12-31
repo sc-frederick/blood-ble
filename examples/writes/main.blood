@@ -30,7 +30,7 @@ pub fn main() fails { ble.Error, std.sys.IoError } {
     }
     provide { std.sys.Host, ble.testing.Sim([move device]) } {
         let timeout = std.time.seconds(2)
-        let session = ble.attach(ble.DeviceId.from_raw(ADDRESS), timeout)?
+        let session = ble.attach(ble.Central.devices()?[0].id, timeout)?
         defer session.close()
         let services = session.services()?
         let loss = alert_level(services, LINK_LOSS)?

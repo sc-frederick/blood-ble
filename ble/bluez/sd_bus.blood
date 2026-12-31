@@ -43,6 +43,7 @@ pub shareable extern service Sys {
 
     priv fn reply_cookie(m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_message_get_reply_cookie"
     priv fn is_signal(m: RawMessage, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_is_signal"
+    priv fn destination(m: RawMessage) -> u64 = "sd_bus_message_get_destination"
     priv fn path(m: RawMessage) -> u64 = "sd_bus_message_get_path"
     priv fn error(m: RawMessage) -> u64 = "sd_bus_message_get_error"
     priv fn peek(m: RawMessage, mut kind: u8, mut contents: u64) -> i32 = "sd_bus_message_peek_type"
@@ -164,6 +165,8 @@ priv enum Request {
     ///
     /// The bus counts rules, so adding one twice needs two removals.
     AddMatch { rule: str }
+    /// A question to the bus itself, whose answer follows everything it sent before. Answered with `Answer.Done`.
+    AskBus
 }
 
 /// How to decode an awaited reply.
@@ -206,6 +209,9 @@ priv fn poll_bus(bus: Bus, awaited: Vec<Awaited>) -> Incoming needs { Sys } fail
         }
         return .Skipped
     }
+    // Any program may address a signal to this connection, whatever its match rules say. The bus checks
+    // the sender only for broadcasts, and those are all that BlueZ and the bus itself send.
+    if Sys.destination(raw) != 0 { return .Skipped }
     match move try m.read_signal() {
         .Ok(.Some(signal)) => .Signalled(signal)
         .Ok(.None) => .Skipped
@@ -437,6 +443,7 @@ priv fn send_request(bus: Bus, request: Request) -> Awaited needs { Sys } fails 
         .SetFilter { adapter, min_rssi } => Awaited { cookie: bus.send(bus.new_filter_call(adapter, min_rssi)?)?, expect: .Nothing }
         .StartNotify { path } => Awaited { cookie: bus.send(bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "StartNotify")?)?, expect: .Nothing }
         .AddMatch { rule } => Awaited { cookie: bus.send(bus.new_match_call("AddMatch", rule)?)?, expect: .Nothing }
+        .AskBus => Awaited { cookie: bus.send(bus.new_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId")?)?, expect: .Nothing }
     }
 }
 

@@ -17,7 +17,7 @@ priv fn send(level: u8) needs { ble.testing.Control, std.sys.Clock } {
 @tag("vm") test "keeps following through link loss and failed attempts" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Stdio.Capture, ble.testing.Sim(sensor()) } {
         scope {
-            let done = fork { (try follow(ADDRESS, 3)).is_ok() }
+            let done = fork { let result: Option<()> = try follow(ADDRESS, 3); result.is_some() }
             send(80)
             ble.testing.Control.fail_next_connect(.ConnectFailed { detail: "out of range" })
             ble.testing.Control.fail_next_connect(.DeviceNotFound)
@@ -33,9 +33,22 @@ priv fn send(level: u8) needs { ble.testing.Control, std.sys.Clock } {
     }
 }
 
+@tag("vm") test "follows a device that is connected already" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Stdio.Capture, ble.testing.Sim(sensor()) } {
+        ble.testing.Control.restore_link(ADDRESS)
+        scope {
+            let done = fork { let result: Option<()> = try follow(ADDRESS, 1); result.is_some() }
+            send(80)
+            assert done.join_ok()
+        }
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "80%\n"
+    }
+}
+
 test "stops at an error that waiting cannot fix" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, ble.testing.Sim(sensor()) } {
         ble.testing.Control.fail_next_connect(.NotPermitted { detail: "pairing needed" })
-        assert (try follow(ADDRESS, 1)) is .Err(.NotPermitted { .. })
+        let refused = try { follow(ADDRESS, 1)?; false } catch { ble.Error.NotPermitted { .. } => true, _ => ? }
+        assert refused
     }
 }

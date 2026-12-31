@@ -138,6 +138,12 @@ test "an invalid UUID is malformed" {
 test "D-Bus errors map to stable failures" {
     assert map_error("org.bluez.Error.NotConnected", "x") == .NotConnected
     assert map_error("org.freedesktop.DBus.Error.UnknownObject", "x") == .StaleHandle
+    assert map_error("org.bluez.Error.Failed", "Operation failed with ATT error: 0x81") == .Rejected { code: 0x81 }
+    // BlueZ writes this for a lost link.
+    assert map_error("org.bluez.Error.Failed", "Operation failed with ATT error: 0x0e") == .Rejected { code: 14 }
+    for odd in ["Operation failed with ATT error: 0x", "Operation failed with ATT error: 0x8", "Operation failed with ATT error: 0x8001", "Operation failed with ATT error: 0xZZ"] {
+        assert map_error("org.bluez.Error.Failed", odd) is .Backend { .. }
+    }
     assert map_error("org.bluez.Error.Failed", "why") == .Backend { code: "org.bluez.Error.Failed", detail: "why" }
 }
 

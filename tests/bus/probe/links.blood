@@ -20,7 +20,7 @@ priv fn error_name(error: ble.Error) -> str {
 }
 
 /// One line for each sighting: the address's last byte, name, strength, power and data.
-priv fn describe(seen: ble.Advertisement) -> str {
+priv fn describe(seen: ble.Sighting) -> str {
     let parts: Vec<str> = [seen.address[15..17].clone(), seen.name.clone() ?? "-", if seen.rssi is .Some(n) { "$n" } else { "-" }]
     if seen.tx_power is .Some(n) { parts.push("tx$n") }
     for m in seen.manufacturer_data { parts.push("m${m.company}=${std.text.join(["$b" for b in m.data], ".")}") }
@@ -197,7 +197,7 @@ priv fn probe_scan_name() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble
 }
 
 /// Scans with the weakest signal given as the second argument.
-priv fn probe_scan_rssi() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Env } fails { ble.Error, std.sys.IoError } {
+priv fn probe_scan_rssi() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let least: Option<i64> = try std.text.parse_i64(std.os.args().get_cloned(1) ?? "")
     std.sys.Stdio.write_out("${scan_result(ble.ScanFilter { min_rssi: least }, SOON)}\n")?
     0

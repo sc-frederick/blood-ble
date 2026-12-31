@@ -2,6 +2,8 @@
 namespace ble
 
 /// Growing delays between attempts. The application sleeps, so it can stop at any time.
+///
+/// This keeps `ble` free of dependencies. Use Blood's `schedule` package for jitter or other policies.
 @derive(Copy, Eq, Show)
 pub struct Backoff { priv next_ns: i64, priv most_ns: i64 }
 
@@ -18,7 +20,8 @@ pub fn Backoff.next(mut b: Backoff) -> std.time.Duration {
     std.time.nanos(ns.to_u64())
 }
 
-/// Reports whether connecting again later could succeed without anyone changing anything.
+/// Reports whether connecting again later could succeed, for example once the device is in range or
+/// Bluetooth is switched on.
 ///
 /// False for a device the system does not know, because it must be found with a scan first, and
 /// for refusals and cancellation.

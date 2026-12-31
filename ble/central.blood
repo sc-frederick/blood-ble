@@ -5,7 +5,8 @@ namespace ble
 ///
 /// Applications declare `needs { ble.Central }`, and the program's entry provides a backend such
 /// as `ble.bluez.Live`. Prefer [[attach]] and [[Session.subscribe]] over the operations here, because
-/// their handles cannot be forgotten.
+/// their handles cannot be forgotten. Release the ids that `attach`, `connect`, `subscribe` and
+/// `start_scan` return here by hand. Ids can be copied into other tasks, and handles cannot.
 ///
 /// Every backend keeps these promises:
 /// - No operation pairs a device. Only `connect` and `disconnect` change its connection. A `connect`
@@ -18,6 +19,8 @@ namespace ble
 /// - Tasks can call operations at the same time. Closing or losing a session fails pending reads
 ///   and writes on it. A write already sent may still take effect.
 /// - Writes use only the requested mode and are never retried automatically.
+/// - A timeout of zero or less fails, normally with `Error.TimedOut`, before anything is asked of a device. `next`
+///   and `next_sighting` first return what has already arrived, so they can be used to poll.
 /// - Cancelling a task scope ends its waiting operations with `Error.Cancelled`.
 /// - `detach`, `unsubscribe` and `stop_scan` never wait, so they are safe in a cancelled scope. They
 ///   accept a session, subscription or scan that has already ended.
@@ -39,7 +42,7 @@ pub shareable service Central {
     /// Starts to look for devices. See [[scan]].
     fn start_scan(filter: ScanFilter, capacity: u64, timeout: std.time.Duration) -> ScanId fails { Error }
     /// Takes the next device a scan has seen, waiting for one if there is none.
-    fn next_sighting(scan: ScanId, timeout: std.time.Duration) -> Advertisement fails { Error }
+    fn next_sighting(scan: ScanId, timeout: std.time.Duration) -> Sighting fails { Error }
     /// Ends a scan. Other programs' scans continue.
     fn stop_scan(scan: ScanId)
     /// Lists the services found when the session was attached.
@@ -132,7 +135,7 @@ pub fn Scan.id(s: Scan) -> ScanId { s.id }
 /// - `Error.TimedOut` means nothing new was seen in time. Call again to keep waiting.
 /// - `Error.Overflow` marks where sightings were dropped. Later calls return what came after.
 /// - `Error.StaleHandle` means the scan ended, for example because Bluetooth was switched off.
-pub fn Scan.next(s: Scan, timeout: std.time.Duration) -> Advertisement needs { Central } fails { Error } {
+pub fn Scan.next(s: Scan, timeout: std.time.Duration) -> Sighting needs { Central } fails { Error } {
     Central.next_sighting(s.id, timeout)?
 }
 

@@ -15,7 +15,7 @@ test "only failures that can pass are transient" {
     for e in [Error.Unavailable { detail: "" }, Error.NotReady { detail: "" }, Error.NotConnected, Error.ConnectFailed { detail: "" }, Error.Busy, Error.TimedOut, Error.StaleHandle] {
         assert e.is_transient()
     }
-    for e in [Error.DeviceNotFound, Error.NotPermitted { detail: "" }, Error.AccessDenied { detail: "" }, Error.Cancelled, Error.Unsupported { detail: "" }, Error.InvalidValueLength, Error.Malformed { detail: "" }] {
+    for e in [Error.DeviceNotFound, Error.NotPermitted { detail: "" }, Error.AccessDenied { detail: "" }, Error.Cancelled, Error.Unsupported { detail: "" }, Error.InvalidValueLength, Error.Rejected { code: 0x80 }, Error.Malformed { detail: "" }] {
         assert !e.is_transient()
     }
 }

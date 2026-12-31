@@ -30,6 +30,7 @@ pub fn Inbox.lose(mut i: Inbox) { if !i.closed { i.lost += 1 } }
 /// Accepts no more values. Those already received can still be taken.
 pub fn Inbox.close(mut i: Inbox) { i.closed = true }
 
+/// Reports whether the subscription has ended. Values may still be waiting.
 pub fn Inbox.is_closed(i: Inbox) -> bool { i.closed }
 
 /// Takes the oldest value, or returns `.None` if the application has to wait for one.

@@ -223,7 +223,8 @@ priv fn State.pump(mut st: State) -> Pumped needs { Sys } {
 /// Handles queued signals before an operation starts, so that it sees link changes already announced.
 ///
 /// Heavy traffic cannot hold a caller here for long. If signals remain, the reply to the operation
-/// still comes after them.
+/// still comes after them. A write is different, because it has an effect before its reply: see
+/// [[settle_signals]].
 priv fn State.catch_up(mut st: State) needs { Sys } {
     for _ in 0..16 {
         if !(st.pump() is .More) { return }
@@ -258,6 +259,11 @@ priv fn State.revive(mut st: State) needs { Sys } fails { ble.Error } {
     st.broken = .None
 }
 
+/// Removes the item at `at`, a position the caller has just looked at.
+priv fn discard<T>(mut items: Vec<T>, at: u64) {
+    let _ = try items.remove(at)
+}
+
 priv fn State.settle(mut st: State, at: u64, move outcome: Result<Answer, ble.Error>) {
     if st.waiters[at].outcome.is_some() { return }
     st.waiters[at].outcome = .Some(move outcome)
@@ -270,7 +276,7 @@ priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answ
     for at in 0..st.rules.len() {
         if st.rules[at].adding != cookie { continue }
         if outcome.is_err() {
-            let _ = try st.rules.remove(at)
+            discard(mut st.rules, at)
         } else {
             st.rules[at].adding = 0
             if !st.rules[at].wanted { st.withdraw(at) }
@@ -341,7 +347,7 @@ priv fn State.settle_stray(mut st: State, cookie: u64, outcome: Result<Answer, b
         if st.strays[at].cookie != cookie { continue }
         let device = st.strays[at].device.clone()
         let interface = hang_up_interface(st.strays[at].classic)
-        let _ = try st.strays.remove(at)
+        discard(mut st.strays, at)
         let wanted = st.is_used(device)
         for d in st.dials { if d.device == device { wanted = true } }
         if outcome.is_ok() && !wanted { let _ = st.send_disconnect(device, interface) }
@@ -353,7 +359,7 @@ priv fn State.settle_hang_up(mut st: State, cookie: u64, outcome: Result<Answer,
     for at in 0..st.hang_ups.len() {
         if st.hang_ups[at].cookie != cookie { continue }
         let device = st.hang_ups[at].device.clone()
-        let _ = try st.hang_ups.remove(at)
+        discard(mut st.hang_ups, at)
         // The signal that ends the sessions can come later. A session on the next connection can only
         // be recorded after this reply.
         if outcome.is_ok() { st.end_all(device) }
@@ -371,7 +377,7 @@ priv fn State.end_all(mut st: State, device: str) needs { Sys } {
 
 priv fn State.remove_dial(mut st: State, at: u64) {
     let device = st.dials[at].device.clone()
-    let _ = try st.dials.remove(at)
+    discard(mut st.dials, at)
     for w in 0..st.waiters.len() {
         let free = match st.waiters[w].awaiting {
             .Undialled { device: wanted } => wanted == device
@@ -619,7 +625,7 @@ priv fn State.drop_rule(mut st: State, id: u64) needs { Sys } {
 
 priv fn State.withdraw(mut st: State, at: u64) needs { Sys } {
     let text = st.rules[at].text.clone()
-    let _ = try st.rules.remove(at)
+    discard(mut st.rules, at)
     if (try send_remove_match(st.bus, text)) is .Err(error) { st.give_up(error) }
 }
 
@@ -702,9 +708,10 @@ priv fn State.start_write(mut st: State, id: ble.CharacteristicId, value: [u8], 
 }
 
 /// Starts a read, if its session is still alive.
-priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+priv fn State.start_read(mut st: State, id: ble.CharacteristicId, caller: Caller) -> u64 needs { Sys, std.sys.Clock } fails { ble.Error } {
     let path = st.target(id)?.path
-    st.start(.Read { path, interface: GATT_CHARACTERISTIC }, .Some(id.session()), waker)?
+    caller.check()?
+    st.start(.Read { path, interface: GATT_CHARACTERISTIC }, .Some(id.session()), caller.waker)?
 }
 
 priv fn State.descriptors(mut st: State, id: ble.CharacteristicId) -> Vec<ble.Descriptor> needs { Sys } fails { ble.Error } {
@@ -726,9 +733,10 @@ priv fn State.descriptor_path(mut st: State, id: ble.DescriptorId) -> str needs 
     st.sessions[at].gatt.descriptors[id.index()].path.clone()
 }
 
-priv fn State.start_descriptor_read(mut st: State, id: ble.DescriptorId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+priv fn State.start_descriptor_read(mut st: State, id: ble.DescriptorId, caller: Caller) -> u64 needs { Sys, std.sys.Clock } fails { ble.Error } {
     let path = st.descriptor_path(id)?
-    st.start(.Read { path, interface: GATT_DESCRIPTOR }, .Some(id.session()), waker)?
+    caller.check()?
+    st.start(.Read { path, interface: GATT_DESCRIPTOR }, .Some(id.session()), caller.waker)?
 }
 
 priv fn State.start_descriptor_write(mut st: State, id: ble.DescriptorId, value: [u8], caller: Caller) -> u64 needs { Sys, std.sys.Clock } fails { ble.Error } {
@@ -782,13 +790,14 @@ priv fn State.unsubscribe(mut st: State, subscription: ble.SubscriptionId) needs
     for at in 0..st.subscriptions.len() {
         if st.subscriptions[at].id == subscription {
             st.stop(at)
-            let _ = try st.subscriptions.remove(at)
+            discard(mut st.subscriptions, at)
             return
         }
     }
 }
 
 /// What the next step of `next` is.
+@derive(Copy)
 priv enum Step<T> { Take(T), Wait { ticket: u64 } }
 
 /// Takes a value, or registers a call that finishes when it is worth trying again.
@@ -836,7 +845,7 @@ priv fn State.start_seed(mut st: State, id: ble.ScanId, waker: std.sys.Waker) ->
     ticket
 }
 
-priv fn State.next_sighting(mut st: State, scan: ble.ScanId, waker: std.sys.Waker) -> Step<ble.Advertisement> needs { Sys } fails { ble.Error } {
+priv fn State.next_sighting(mut st: State, scan: ble.ScanId, waker: std.sys.Waker) -> Step<ble.Sighting> needs { Sys } fails { ble.Error } {
     st.catch_up()
     let .Some(at) = st.scan(scan) else { fail .StaleHandle }
     if st.scans[at].sightings.take()? is .Some(seen) { return .Take(seen) }
@@ -903,6 +912,11 @@ priv fn poll_failed(error: std.sys.IoError) -> ble.Error {
     .Backend { code: "poll", detail: "$error" }
 }
 
+/// Nothing can be done about a poller that fails to close.
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
 priv fn Caller.open(timeout: std.time.Duration) -> Caller needs { std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     if std.tasks.scope_cancelled() { fail .Cancelled }
     let ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 }
@@ -910,7 +924,7 @@ priv fn Caller.open(timeout: std.time.Duration) -> Caller needs { std.sys.Clock,
     let poller = std.sys.Poll.open() catch { e => fail poll_failed(e) }
     let waker = poller.waker(std.sys.Token { raw: WAKE_TOKEN }) catch {
         e => {
-            let _ = try std.sys.Poll.close(mut poller)
+            close_poller(mut poller)
             fail poll_failed(e)
         }
     }
@@ -920,7 +934,7 @@ priv fn Caller.open(timeout: std.time.Duration) -> Caller needs { std.sys.Clock,
 priv fn Caller.close(move c: Caller) needs { std.sys.Poll } {
     let Caller { poller, waker, .. } = move c
     waker.release()
-    let _ = try std.sys.Poll.close(mut poller)
+    close_poller(mut poller)
 }
 
 /// Fails if the call has to stop now.
@@ -936,6 +950,10 @@ priv fn Caller.sleep(mut c: Caller, interest: BusInterest) needs { std.sys.Clock
     if now >= c.deadline_ns { fail .TimedOut }
     let until_ns = std.num.min(c.deadline_ns, interest.until_ns)
     if now >= until_ns { return }
+    if c.watching is .Some(w) && w.fd != interest.fd {
+        // Another call replaced a broken bus while this one was between two waits.
+        fail .Unavailable { detail: "the system bus connection was lost" }
+    }
     if c.watching is .Some(w) && w.fd == interest.fd && w.read == interest.read && w.write == interest.write {
         // The poller already watches for this.
     } else {
@@ -1128,7 +1146,7 @@ priv fn start_discovery(control: Bus, adapter: str, min_rssi: Option<i64>, deadl
     }
 }
 
-priv fn next_sighting(state: std.sync.Shared<std.sync.Mutex<State>>, scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+priv fn next_sighting(state: std.sync.Shared<std.sync.Mutex<State>>, scan: ble.ScanId, timeout: std.time.Duration) -> ble.Sighting needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
     defer wake_finished(state)
@@ -1167,7 +1185,7 @@ priv fn read(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.Characterist
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
     defer wake_finished(state)
-    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_read(id, caller.waker)? }
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_read(id, caller)? }
     match move wait_for(state, mut caller, ticket)? {
         .Bytes(value) => value
         _ => fail .Malformed { detail: "unexpected reply to ReadValue" }
@@ -1178,17 +1196,27 @@ priv fn read_descriptor(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.D
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
     defer wake_finished(state)
-    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_descriptor_read(id, caller.waker)? }
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_descriptor_read(id, caller)? }
     match move wait_for(state, mut caller, ticket)? {
         .Bytes(value) => value
         _ => fail .Malformed { detail: "unexpected reply to ReadValue" }
     }
 }
 
+/// Handles every signal the bus has received so far, unless the session ends first. Use it before a write. The
+/// peripheral acts on a write before its reply comes, so a signal that ends the session must not wait.
+///
+/// An empty socket does not prove that nothing waits, because the bus holds what the socket has no room
+/// for. It delivers in order, so its answer to a call comes after all of that.
+priv fn settle_signals(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, session: ble.SessionId) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let _ = request(state, mut caller, .AskBus, .Some(session))?
+}
+
 priv fn write_descriptor(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.DescriptorId, value: [u8], timeout: std.time.Duration) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
     defer wake_finished(state)
+    settle_signals(state, mut caller, id.session())?
     let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_descriptor_write(id, value, caller)? }
     let _ = wait_for(state, mut caller, ticket)?
 }
@@ -1197,6 +1225,7 @@ priv fn write(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.Characteris
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
     defer wake_finished(state)
+    settle_signals(state, mut caller, id.session())?
     let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_write(id, value, mode, caller)? }
     let _ = wait_for(state, mut caller, ticket)?
 }
@@ -1263,7 +1292,7 @@ pub layer Client: ble.Central needs { Sys, std.sys.Clock, std.sys.Poll } fails {
     fn start_scan(filter: ble.ScanFilter, capacity: u64, timeout: std.time.Duration) -> ble.ScanId fails { ble.Error } {
         ble.bluez.start_scan(state, filter, capacity, timeout)?
     }
-    fn next_sighting(scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement fails { ble.Error } {
+    fn next_sighting(scan: ble.ScanId, timeout: std.time.Duration) -> ble.Sighting fails { ble.Error } {
         ble.bluez.next_sighting(state, scan, timeout)?
     }
     fn stop_scan(scan: ble.ScanId) {

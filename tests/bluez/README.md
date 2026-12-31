@@ -34,4 +34,6 @@ Measured on 2026-12-31 on Ubuntu 24.04 x86-64, with every step including `both_l
 | 5.85 with `-E` | Ubuntu 26.04 | Never answers | 130 passed |
 | 5.88 | Fedora 43 | Works | 134 passed |
 
+The suite failed once on 5.64 between runs that passed, because BlueZ went on scanning after its client had gone. See [the known gaps](../../docs/roadmap.md#known-gaps).
+
 These runs found two problems, now fixed: the library could not connect at all on 5.85, with or without `-E`. Only 5.88 can hold a Low Energy connection beside a Classic one, so `both_links` checks more there. On the others it checks that `connect` fails and leaves the Classic connection alone.

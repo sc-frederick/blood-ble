@@ -77,7 +77,7 @@ priv fn Desk.stream(d: Desk, name: str) -> ble.SubscriptionId fails { ble.Error 
     fail wrong("no such subscription")
 }
 
-priv fn describe(seen: ble.Advertisement) -> str {
+priv fn describe(seen: ble.Sighting) -> str {
     let parts: Vec<str> = ["rssi=${seen.rssi ?? 0}", "name=${std.text.to_hex(std.bytes.of_str(seen.name.clone() ?? ""))}"]
     for uuid in seen.services { parts.push("service=$uuid") }
     for m in seen.manufacturer_data { parts.push("company${m.company}=${hex(m.data)}") }

@@ -136,7 +136,7 @@ pub enum WriteMode {
     WithoutResponse
 }
 
-/// The operations a characteristic declares.
+/// What a characteristic allows on this connection.
 @derive(Copy, Eq, Show, Default)
 pub struct Properties {
     pub read: bool = false

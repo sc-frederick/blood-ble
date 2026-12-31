@@ -116,7 +116,7 @@ pub fn main() -> u8 {
             Problem.Ambiguous { count } => complain("$count devices match. Pass the address of one.")
             Problem.NoBatteryLevel => complain("the device has no Battery Level characteristic.")
             Problem.InvalidLevel { value } => complain("the device sent an invalid battery level: ${std.enc.hex_str(value)}")
-            e => complain("$e")
+            e => complain(e.message())
         }
     }
 }

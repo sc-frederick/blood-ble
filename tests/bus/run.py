@@ -24,11 +24,12 @@ CASES = [
     ("rejects an empty value", {"values": [[]]}, 1, "invalid battery level", 1),
     ("rejects a level over 100", {"values": [[101]]}, 1, "invalid battery level: 65", 1),
     ("reports a disconnected device", {"connected": False}, 1, "no matching device", 0),
-    ("reports a refusal", {"error": "org.bluez.Error.NotPermitted"}, 1, "NotPermitted", 1),
+    ("reports a refusal", {"error": "org.bluez.Error.NotPermitted"}, 1, "perhaps because it is not paired", 1),
+    ("reports a peripheral's own error code", {"error": "org.bluez.Error.Failed", "message": "Operation failed with ATT error: 0x81"}, 1, "ATT error 0x81", 1),
     ("reports an unknown error", {"error": "org.example.Odd"}, 1, "org.example.Odd", 1),
-    ("reports a vanished characteristic", {"unexported": True}, 1, "StaleHandle", 0),
+    ("reports a vanished characteristic", {"unexported": True}, 1, "the connection or scan has ended", 0),
     ("reports a daemon crash during a read", {"crash": True}, 1, "battery: ", 1),
-    ("reports a missing daemon", None, 1, "Unavailable", 0),
+    ("reports a missing daemon", None, 1, "Bluetooth is unavailable", 0),
 ]
 
 # The probe reads twice in one session, then attaches again and reads. name, scenario, output, reads
@@ -37,7 +38,8 @@ KEPT = "first: 57\nsecond: 57\nattached: true\nagain: 57\n"
 PROBES = [(f"ends a session after {event}", {"after_first_read": event}, STALE, None)
           for event in ("link_loss", "le_link_loss", "services_lost", "device_removed", "service_removed", "restart")]
 PROBES += [(f"rejects a value read across {event}", {"before_second_reply": event}, STALE, 3) for event in ("link_loss", "restart")]
-PROBES += [("keeps a session through unrelated signals", {"after_first_read": "unrelated", "before_second_reply": "unrelated"}, KEPT, 3)]
+PROBES += [("keeps a session through unrelated signals", {"after_first_read": "unrelated", "before_second_reply": "unrelated"}, KEPT, 3),
+           ("ignores signals another program forges", {"after_first_read": "forged", "before_second_reply": "forged"}, KEPT, 3)]
 CASES += [(name, scenario, 0, output, reads, PROBE) for name, scenario, output, reads in PROBES]
 CASES += [("times out on a silent peripheral", {"hang": True}, 1, "first: TimedOut", 1, PROBE)]
 CASES += [("wakes a blocked read on link loss", {"hang": True, "during_read": "link_loss"}, 1, "first: StaleHandle", 1, PROBE)]
@@ -52,6 +54,8 @@ CASES += [("never crosses connections under stress", {"flap": True}, 0, "crossed
 CASES += [("delivers notifications and reports an overflow", {"burst": 20, "later": [[700, 21]]}, 0,
            "held: 1,2,3,4,5,6,7,8\nthen: Overflow { lost: 12 }\nthen: TimedOut\ncancelled: true\nthen: 21\n"
            "second: Busy\nclosed: StaleHandle\nagain: 1\n", None, PROBE, "notify")]
+CASES += [("ignores values another program forges", {"burst": 2, "forge_value": True, "during_notify": "link_loss"}, 0,
+           "values: 1,2\nthen: StaleHandle\nagain: 1\n", None, PROBE, "notify_loss")]
 CASES += [("ends a subscription on link loss", {"burst": 2, "during_notify": "link_loss"}, 0,
            "values: 1,2\nthen: StaleHandle\nagain: 1\n", None, PROBE, "notify_loss")]
 CASES += [("withdraws an unanswered subscription", {"hang_notify": True}, 0, "subscribe: TimedOut\nagain: TimedOut\n", None, PROBE, "notify_hang")]
@@ -88,6 +92,8 @@ CASES += [
     ("maps a remote length failure", {"writes": [REQUEST], "error": "org.bluez.Error.InvalidValueLength"},
      1, "InvalidValueLength", 0, PROBE, "write_request"),
 ]
+CASES += [("sends no write while a lost link waits behind thousands of signals", {"writes": [], "after_first_read": "backlog"}, 0,
+           "stale: true", 1, PROBE, "write_backlog")]
 CASES += [(f"never replays a write after {event}", {"writes": [REQUEST], "during_write": event},
            0, "stale: true", 0, PROBE, "write_loss") for event in ("link_loss", "restart")]
 CASES += [(f"ignores the late reply after {stop}", {"writes": [REQUEST, "0002:command:02"], "late": True},
@@ -338,7 +344,7 @@ def probe_guard():
 def no_bus():
     env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/bus")
     got = subprocess.run([BATTERY], env=env, capture_output=True, text=True, timeout=30)
-    ok = got.returncode == 1 and "Unavailable" in got.stderr
+    ok = got.returncode == 1 and "Bluetooth is unavailable" in got.stderr
     return "reports a missing system bus", None if ok else got.stdout + got.stderr
 
 

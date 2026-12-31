@@ -98,6 +98,7 @@ priv enum Until {
 priv struct Waiter { ticket: u64, until: Until, bell: std.sync.Sink<bool> }
 
 /// The next step of an operation that may have to wait.
+@derive(Copy)
 priv enum Step<T> { Done(T), Wait { ticket: u64 } }
 
 priv struct World {
@@ -181,6 +182,12 @@ priv fn deadline(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now().saturating_add(if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 })
 }
 
+/// The deadline of an operation that asks something of a device.
+priv fn device_deadline(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } fails { ble.Error } {
+    if timeout.ns <= 0 { fail .TimedOut }
+    deadline(timeout)
+}
+
 priv fn World.find(w: World, address: str) -> Option<u64> {
     for i in 0..w.peripherals.len() {
         if w.peripherals[i].address == address { return .Some(i) }
@@ -251,14 +258,14 @@ priv fn World.start_scan(mut w: World, filter: ble.ScanFilter, capacity: u64) ->
     let id = ble.ScanId.fresh()
     let sightings = ble.Sightings.new(filter, capacity)
     for p in w.peripherals {
-        if p.advertising && !p.link.is_attachable() { sightings.push(advertisement(p, p.rssi)) }
+        if p.advertising && !p.link.is_attachable() { sightings.push(sighting(p, p.rssi)) }
     }
     w.scans.push(SimScan { id, sightings: move sightings })
     id
 }
 
-priv fn advertisement(p: Peripheral, rssi: i64) -> ble.Advertisement {
-    ble.Advertisement {
+priv fn sighting(p: Peripheral, rssi: i64) -> ble.Sighting {
+    ble.Sighting {
         device: ble.DeviceId.from_raw(p.address)
         address: p.address.clone()
         name: p.name.clone()
@@ -274,7 +281,7 @@ priv fn World.advertise(mut w: World, address: str, rssi: i64) -> bool {
     let .Some(at) = w.find(address) else { return false }
     let accepted = false
     for s in 0..w.scans.len() {
-        if w.scans[s].sightings.push(advertisement(w.peripherals[at], rssi)) {
+        if w.scans[s].sightings.push(sighting(w.peripherals[at], rssi)) {
             w.ring(.Sighting { scan: w.scans[s].id })
             accepted = true
         }
@@ -282,7 +289,7 @@ priv fn World.advertise(mut w: World, address: str, rssi: i64) -> bool {
     accepted
 }
 
-priv fn World.next_sighting(mut w: World, scan: ble.ScanId, bell: std.sync.Channel<bool>) -> Step<ble.Advertisement> fails { ble.Error } {
+priv fn World.next_sighting(mut w: World, scan: ble.ScanId, bell: std.sync.Channel<bool>) -> Step<ble.Sighting> fails { ble.Error } {
     for at in 0..w.scans.len() {
         if w.scans[at].id == scan {
             if w.scans[at].sightings.take()? is .Some(seen) { return .Done(seen) }
@@ -455,7 +462,7 @@ priv fn World.notify(mut w: World, address: str, characteristic: std.Uuid, value
 /// Ends the session at `at` in the list, its subscriptions and the operations waiting on it.
 priv fn World.end(mut w: World, at: u64) {
     let ended = w.sessions[at]
-    let _ = try w.sessions.remove(at)
+    w.sessions.retain { s => s.id != ended.id }
     for s in 0..w.subscriptions.len() {
         if w.subscriptions[s].session == ended.id {
             w.subscriptions[s].inbox.close()
@@ -502,7 +509,7 @@ priv fn World.restore_link(mut w: World, address: str) {
 }
 
 priv fn attach(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { std.sys.Clock } fails { ble.Error } {
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -516,7 +523,7 @@ priv fn attach(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.Device
 }
 
 priv fn read(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { std.sys.Clock } fails { ble.Error } {
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -530,8 +537,7 @@ priv fn read(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.Characterist
 }
 
 priv fn write(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) needs { std.sys.Clock } fails { ble.Error } {
-    if timeout.ns <= 0 { fail .TimedOut }
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -545,7 +551,7 @@ priv fn write(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.Characteris
 }
 
 priv fn subscribe(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, capacity: u64, timeout: std.time.Duration) -> ble.SubscriptionId needs { std.sys.Clock } fails { ble.Error } {
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -575,7 +581,7 @@ priv fn next(world: std.sync.Shared<std.sync.Mutex<World>>, subscription: ble.Su
 priv fn connect(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { std.sys.Clock } fails { ble.Error } {
     let dialling: Option<u64> = .None
     defer if dialling is .Some(at) { std.sync.Shared.with_mutex(world) { mut w => w.dialling.retain { d => d != at } } }
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -588,7 +594,7 @@ priv fn connect(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.Devic
     fail .Cancelled
 }
 
-priv fn next_sighting(world: std.sync.Shared<std.sync.Mutex<World>>, scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement needs { std.sys.Clock } fails { ble.Error } {
+priv fn next_sighting(world: std.sync.Shared<std.sync.Mutex<World>>, scan: ble.ScanId, timeout: std.time.Duration) -> ble.Sighting needs { std.sys.Clock } fails { ble.Error } {
     let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
@@ -603,7 +609,7 @@ priv fn next_sighting(world: std.sync.Shared<std.sync.Mutex<World>>, scan: ble.S
 }
 
 priv fn read_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.DescriptorId, timeout: std.time.Duration) -> Vec<u8> needs { std.sys.Clock } fails { ble.Error } {
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -617,8 +623,7 @@ priv fn read_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.D
 }
 
 priv fn write_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.DescriptorId, value: [u8], timeout: std.time.Duration) needs { std.sys.Clock } fails { ble.Error } {
-    if timeout.ns <= 0 { fail .TimedOut }
-    let until = deadline(timeout)
+    let until = device_deadline(timeout)?
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
@@ -657,13 +662,15 @@ pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control needs { s
     fn connect(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
         ble.testing.connect(world, device, timeout)?
     }
-    fn disconnect(device: ble.DeviceId, _timeout: std.time.Duration) fails { ble.Error } {
+    fn disconnect(device: ble.DeviceId, timeout: std.time.Duration) fails { ble.Error } {
+        let _ = device_deadline(timeout)?
         std.sync.Shared.with_mutex(world) { mut w => w.disconnect(device)? }
     }
-    fn start_scan(filter: ble.ScanFilter, capacity: u64, _timeout: std.time.Duration) -> ble.ScanId fails { ble.Error } {
+    fn start_scan(filter: ble.ScanFilter, capacity: u64, timeout: std.time.Duration) -> ble.ScanId fails { ble.Error } {
+        let _ = device_deadline(timeout)?
         std.sync.Shared.with_mutex(world) { mut w => w.start_scan(filter, capacity)? }
     }
-    fn next_sighting(scan: ble.ScanId, timeout: std.time.Duration) -> ble.Advertisement fails { ble.Error } {
+    fn next_sighting(scan: ble.ScanId, timeout: std.time.Duration) -> ble.Sighting fails { ble.Error } {
         ble.testing.next_sighting(world, scan, timeout)?
     }
     fn stop_scan(scan: ble.ScanId) {

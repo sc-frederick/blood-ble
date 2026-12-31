@@ -20,6 +20,12 @@ pub enum Error {
     ConnectFailed { detail: str }
     /// The peripheral refused the operation, often because it needs pairing or authorization.
     NotPermitted { detail: str }
+    /// The peripheral answered with this ATT error code. Codes 0x80 to 0x9F are the application's own, and
+    /// 0xE0 to 0xFF are common to several profiles (Core Specification Supplement, Part B).
+    ///
+    /// BlueZ turns some standard codes into other errors, such as `NotPermitted` and
+    /// `InvalidValueLength`. It also reports 0x0E, "unlikely error", for a link that dropped.
+    Rejected { code: u8 }
     /// The attribute or backend does not support the operation.
     Unsupported { detail: str }
     /// The value has an invalid length for this characteristic or write mode.
@@ -38,4 +44,27 @@ pub enum Error {
     Malformed { detail: str }
     /// Any other failure, with the backend's own error code.
     Backend { code: str, detail: str }
+}
+
+/// Describes the failure in words, for people to read. The text can change between versions.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Unavailable { detail } => "Bluetooth is unavailable ($detail)"
+        .NotReady { detail } => "Bluetooth is switched off or has no adapter ($detail)"
+        .AccessDenied { detail } => "this program may not use Bluetooth ($detail)"
+        .DeviceNotFound => "the device is not known to the system, so scan for it first"
+        .NotConnected => "the device is not connected"
+        .ConnectFailed { detail } => "the device did not accept a connection ($detail)"
+        .NotPermitted { detail } => "the device refused, perhaps because it is not paired ($detail)"
+        .Rejected { code } => "the device answered with ATT error 0x${std.enc.hex_str([code])}"
+        .Unsupported { detail } => "not supported ($detail)"
+        .InvalidValueLength => "the value has the wrong length"
+        .Busy => "another operation is still running"
+        .TimedOut => "it took too long"
+        .Cancelled => "it was cancelled"
+        .StaleHandle => "the connection or scan has ended"
+        .Overflow { lost } => "$lost values were lost because the program fell behind"
+        .Malformed { detail } => "the backend sent invalid data ($detail)"
+        .Backend { code, detail } => "$detail ($code)"
+    }
 }
