@@ -1,0 +1,50 @@
+namespace battery
+
+priv const ADDRESS: str = "C0:00:00:00:00:01"
+
+priv fn peripheral(address: str, move levels: Vec<Vec<u8>>) -> ble.testing.Peripheral {
+    let characteristics: Vec<ble.testing.Characteristic> = []
+    for value in move levels {
+        characteristics.push(ble.testing.Characteristic { uuid: ble.uuid16(BATTERY_LEVEL), value: move value })
+    }
+    ble.testing.Peripheral {
+        address: address.clone()
+        name: .Some("Sensor")
+        services: [ble.testing.Service { uuid: ble.uuid16(BATTERY_SERVICE), characteristics: move characteristics }]
+    }
+}
+
+test "prints the level and leaves the device connected" {
+    provide { std.sys.Stdio.Capture, ble.testing.Sim([peripheral(ADDRESS, [[57]])]) } {
+        run(.None)?
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("Battery: 57%\n")
+        assert ble.testing.Control.open_sessions() == 0
+        assert ble.testing.Control.is_connected(ADDRESS)
+    }
+}
+
+test "a failed read still closes the session" {
+    provide { std.sys.Stdio.Capture, ble.testing.Sim([peripheral(ADDRESS, [[57]])]) } {
+        ble.testing.Control.fail_next_read(.NotConnected)
+        let failed = try { run(.None)?; false } catch { ble.Error.NotConnected => true, _ => ? }
+        assert failed
+        assert ble.testing.Control.open_sessions() == 0
+    }
+}
+
+test "two matching devices need an explicit choice" {
+    provide { ble.testing.Sim([peripheral(ADDRESS, [[1]]), peripheral("C0:00:00:00:00:0A", [[2]])]) } {
+        let devices = ble.Central.devices()?
+        assert (try select(devices, .None)) == .Err(.Ambiguous { count: 2 })
+        assert select(devices, .Some("c0:00:00:00:00:0a"))?.raw() == "C0:00:00:00:00:0A"
+        assert (try select(devices, .Some("nothing"))) == .Err(.NoMatch)
+    }
+}
+
+test "levels are one byte from 0 to 100" (seed: u64, mut tape: std.Tape) {
+    let byte = tape.pick(256).to_u8()
+    let decoded = try decode_level([byte])
+    assert decoded.is_ok() == (byte <= 100)
+    assert (try decode_level([])).is_err()
+    assert (try decode_level([byte, byte])).is_err()
+}

@@ -1,0 +1,122 @@
+/// Lists adapters, devices and GATT attributes, then prints a peripheral's battery level.
+///
+/// Usage: `battery [ADDRESS|NAME]`. Without an argument it uses the only connected device that
+/// lists the Battery Service.
+namespace battery
+
+priv const BATTERY_SERVICE: u16 = 0x180f
+priv const BATTERY_LEVEL: u16 = 0x2a19
+
+/// Why no battery level could be shown.
+@derive(Eq, Show)
+pub enum Problem {
+    NoMatch
+    /// Several connected devices match, so the user must pick one.
+    Ambiguous { count: u64 }
+    NoBatteryLevel
+    /// The value is not one byte from 0 to 100, as the Battery Service requires.
+    InvalidLevel { value: Vec<u8> }
+}
+
+/// Picks the device to read. An address match ignores case.
+pub fn select(devices: [ble.Device], wanted: Option<str>) -> ble.DeviceId fails { Problem } {
+    let matches: Vec<ble.DeviceId> = []
+    for d in devices {
+        let hit = match wanted {
+            .Some(text) => std.text.eq_ignore_ascii_case(d.address, text) || d.name == Option.Some(text.clone())
+            .None => d.link.is_attachable() && d.services.contains(ble.uuid16(BATTERY_SERVICE))
+        }
+        if hit { matches.push(d.id.clone()) }
+    }
+    if matches.is_empty() { fail .NoMatch }
+    if matches.len() > 1 { fail .Ambiguous { count: matches.len() } }
+    matches[0].clone()
+}
+
+/// Decodes a Battery Level value.
+pub fn decode_level(value: [u8]) -> u8 fails { Problem } {
+    if value.len() != 1 || value[0] > 100 { fail .InvalidLevel { value: value.to_vec() } }
+    value[0]
+}
+
+/// Reads every Battery Level characteristic. A device with several batteries has several.
+pub fn read_levels(session: ble.Session) -> Vec<u8> needs { ble.Central } fails { ble.Error, Problem } {
+    let services = session.services()?
+    let found = ble.find_characteristics(services, ble.uuid16(BATTERY_SERVICE), ble.uuid16(BATTERY_LEVEL))
+    if found.is_empty() { fail .NoBatteryLevel }
+    let levels: Vec<u8> = []
+    for c in found { levels.push(decode_level(session.read(c.id, std.time.seconds(10))?)?) }
+    levels
+}
+
+priv fn uuid_label(uuid: std.Uuid) -> str {
+    if ble.short_uuid(uuid) is .Some(short) { "0x${std.enc.hex_str([(short >> 8).to_u8(), short.to_u8()])}" } else { uuid.text() }
+}
+
+priv fn property_names(p: ble.Properties) -> str {
+    let names: Vec<str> = []
+    if p.read { names.push("read") }
+    if p.write { names.push("write") }
+    if p.write_without_response { names.push("write-without-response") }
+    if p.notify { names.push("notify") }
+    if p.indicate { names.push("indicate") }
+    std.text.join(names, ", ")
+}
+
+priv fn print_devices(devices: [ble.Device]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Devices\n")?
+    for d in devices {
+        let name = d.name.clone() ?? "(unnamed)"
+        let link = match d.link {
+            .LowEnergy => "connected"
+            .Unspecified => "connected, transport unknown"
+            .Disconnected => "no LE connection"
+        }
+        let paired = if d.paired { ", paired" } else { "" }
+        std.sys.Stdio.write_out("  ${d.address}  $name  [$link$paired]\n")?
+    }
+}
+
+/// Runs the example against any backend.
+pub fn run(wanted: Option<str>) needs { ble.Central, std.sys.Stdio } fails { ble.Error, Problem, std.sys.IoError } {
+    std.sys.Stdio.write_out("Adapters\n")?
+    for a in ble.Central.adapters()? {
+        let power = if a.powered { "on" } else { "off" }
+        std.sys.Stdio.write_out("  ${a.address}  ${a.name}  [power $power]\n")?
+    }
+    let devices = ble.Central.devices()?
+    print_devices(devices)?
+
+    let session = ble.attach(select(devices, wanted)?, std.time.seconds(10))?
+    defer session.close()
+    std.sys.Stdio.write_out("Services\n")?
+    for s in session.services()? {
+        std.sys.Stdio.write_out("  ${uuid_label(s.uuid)}\n")?
+        for c in s.characteristics {
+            std.sys.Stdio.write_out("    ${uuid_label(c.uuid)}  [${property_names(c.properties)}]\n")?
+        }
+    }
+    for level in read_levels(session)? { std.sys.Stdio.write_out("Battery: $level%\n")? }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("battery: $message")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            provide { ble.bluez.Live } { run(args.get_cloned(0))? }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            Problem.NoMatch => complain("no matching device. Pass an address or name from the list.")
+            Problem.Ambiguous { count } => complain("$count devices match. Pass the address of one.")
+            Problem.NoBatteryLevel => complain("the device has no Battery Level characteristic.")
+            Problem.InvalidLevel { value } => complain("the device sent an invalid battery level: ${std.enc.hex_str(value)}")
+            e => complain("$e")
+        }
+    }
+}
