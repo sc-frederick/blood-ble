@@ -81,11 +81,9 @@ priv struct World {
     /// Positions of peripherals that do not answer.
     stalled: Vec<u64> = []
     subscriptions: Vec<SimSubscription> = []
-    last_subscription: u64 = 0
     waiters: Vec<Waiter>
     last_ticket: u64 = 0
     sessions: Vec<SimSession> = []
-    last_session: u64 = 0
     read_failures: std.VecDeque<ble.Error>
     write_failures: std.VecDeque<ble.Error>
     writes: Vec<Write> = []
@@ -137,10 +135,10 @@ priv fn World.forget(mut w: World, ticket: u64) {
     }
 }
 
-/// Waits for the bell, then withdraws the call. The caller tries again and may have to wait once
-/// more, with a fresh timeout, if another task took what it was woken for.
-priv fn wait(world: std.sync.Shared<std.sync.Mutex<World>>, bell: std.sync.Channel<bool>, ticket: u64, timeout: std.time.Duration) fails { ble.Error } {
-    let rung = bell.recv_timeout(if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 })
+/// Waits for the bell until `deadline_ns`, then withdraws the call. The caller tries again, and
+/// waits for what is left if another task took what it was woken for.
+priv fn wait(world: std.sync.Shared<std.sync.Mutex<World>>, bell: std.sync.Channel<bool>, ticket: u64, deadline_ns: u64) needs { std.sys.Clock } fails { ble.Error } {
+    let rung = bell.recv_timeout(deadline_ns.saturating_sub(std.sys.Clock.now()))
     std.sync.Shared.with_mutex(world) { mut w => w.forget(ticket) }
     match rung {
         .Ok(_) => {}
@@ -148,6 +146,10 @@ priv fn wait(world: std.sync.Shared<std.sync.Mutex<World>>, bell: std.sync.Chann
         // Nothing closes the bell, so only a cancelled scope ends the wait this way.
         .Err(.Closed) => fail .Cancelled
     }
+}
+
+priv fn deadline(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 })
 }
 
 priv fn World.find(w: World, address: str) -> Option<u64> {
@@ -184,8 +186,7 @@ priv fn World.attach(mut w: World, device: ble.DeviceId, bell: std.sync.Channel<
     let .Some(at) = w.find(device.raw()) else { fail .DeviceNotFound }
     if !w.peripherals[at].link.is_attachable() { fail .NotConnected }
     if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Attach { peripheral: at }, bell) } }
-    w.last_session += 1
-    let id = ble.SessionId.from_raw(w.last_session)
+    let id = ble.SessionId.fresh()
     w.sessions.push(SimSession { id, peripheral: at })
     .Done(id)
 }
@@ -255,8 +256,7 @@ priv fn World.subscribe(mut w: World, id: ble.CharacteristicId, capacity: u64, b
     let (s, c) = w.position(at, id.index())?
     let properties = w.peripherals[at].services[s].characteristics[c].properties
     if !properties.notify && !properties.indicate { fail .Unsupported { detail: "characteristic has no notifications or indications" } }
-    w.last_subscription += 1
-    let subscription = ble.SubscriptionId.from_raw(w.last_subscription)
+    let subscription = ble.SubscriptionId.fresh()
     w.subscriptions.push(SimSubscription { id: subscription, session: id.session(), peripheral: at, index: id.index(), inbox: ble.Inbox.new(capacity) })
     .Done(subscription)
 }
@@ -299,7 +299,6 @@ priv fn World.end(mut w: World, at: u64) {
             w.ring(.Arrival { subscription: w.subscriptions[s].id })
         }
     }
-    // A spurious wake would restart the timeout of another session's pending write.
     w.ring(.Answers { session: ended.id })
 }
 
@@ -339,67 +338,72 @@ priv fn World.reconnect(mut w: World, address: str) {
     w.peripherals[at].link = .LowEnergy
 }
 
-priv fn attach(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
+priv fn attach(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
         let step = std.sync.Shared.with_mutex(world) { mut w => w.attach(device, bell)? }
         match move step {
             .Done(value) => return value
-            .Wait { ticket } => wait(world, bell, ticket, timeout)?
+            .Wait { ticket } => wait(world, bell, ticket, until)?
         }
     }
     fail .Cancelled
 }
 
-priv fn read(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
+priv fn read(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
         let step = std.sync.Shared.with_mutex(world) { mut w => w.read(id, bell)? }
         match move step {
             .Done(value) => return value
-            .Wait { ticket } => wait(world, bell, ticket, timeout)?
+            .Wait { ticket } => wait(world, bell, ticket, until)?
         }
     }
     fail .Cancelled
 }
 
-priv fn write(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) fails { ble.Error } {
+priv fn write(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) needs { std.sys.Clock } fails { ble.Error } {
     if timeout.ns <= 0 { fail .TimedOut }
+    let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
         let step = std.sync.Shared.with_mutex(world) { mut w => w.write(id, value, mode, bell)? }
         match move step {
             .Done(_) => return
-            .Wait { ticket } => wait(world, bell, ticket, timeout)?
+            .Wait { ticket } => wait(world, bell, ticket, until)?
         }
     }
     fail .Cancelled
 }
 
-priv fn subscribe(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, capacity: u64, timeout: std.time.Duration) -> ble.SubscriptionId fails { ble.Error } {
+priv fn subscribe(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, capacity: u64, timeout: std.time.Duration) -> ble.SubscriptionId needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
         let step = std.sync.Shared.with_mutex(world) { mut w => w.subscribe(id, capacity, bell)? }
         match move step {
             .Done(value) => return value
-            .Wait { ticket } => wait(world, bell, ticket, timeout)?
+            .Wait { ticket } => wait(world, bell, ticket, until)?
         }
     }
     fail .Cancelled
 }
 
-priv fn next(world: std.sync.Shared<std.sync.Mutex<World>>, subscription: ble.SubscriptionId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
+priv fn next(world: std.sync.Shared<std.sync.Mutex<World>>, subscription: ble.SubscriptionId, timeout: std.time.Duration) -> Vec<u8> needs { std.sys.Clock } fails { ble.Error } {
+    let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
         let step = std.sync.Shared.with_mutex(world) { mut w => w.next(subscription, bell)? }
         match move step {
             .Done(value) => return value
-            .Wait { ticket } => wait(world, bell, ticket, timeout)?
+            .Wait { ticket } => wait(world, bell, ticket, until)?
         }
     }
     fail .Cancelled
@@ -408,11 +412,14 @@ priv fn next(world: std.sync.Shared<std.sync.Mutex<World>>, subscription: ble.Su
 /// Simulates one powered adapter and `peripherals`. Each `provide` starts from fresh state.
 ///
 /// Operations finish at once, except on a device stopped with [[Control.stall]] and in `next` while
-/// nothing has arrived. Those wait as they would on a real device. In `blood test` time is virtual,
-/// so a timeout costs no real time. Provide `std.tasks.Tasks.Deterministic` to use several tasks.
+/// nothing has arrived. Those wait as they would on a real device.
+///
+/// Provide `std.sys.Clock.Fixed` for tests that never wait. For tests that do, provide
+/// `std.tasks.SimClock`, whose time is virtual, so a timeout costs no real time. Add
+/// `std.tasks.Tasks.Deterministic` to use several tasks.
 ///
 /// Reading a characteristic never adds a value to its subscription, although BlueZ may do that.
-pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control {
+pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control needs { std.sys.Clock } {
     let world: std.sync.Shared<std.sync.Mutex<World>> = world_new(move peripherals)
     defer world_release(move world)
 

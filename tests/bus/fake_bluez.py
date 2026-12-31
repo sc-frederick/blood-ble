@@ -67,6 +67,7 @@ held = []
 # (client, path) pairs. As with BlueZ, a client can start each characteristic once, and link loss
 # does not end what it started.
 notifiers = set()
+started = []
 sequence = 0
 
 
@@ -99,7 +100,15 @@ def stream():
     return True
 
 
+def forget_client(_bus, client):
+    notifiers.difference_update({pair for pair in notifiers if pair[0] == client})
+
+
 def start_notify(sender, path, call):
+    if scenario.get("kept_session") and not started:
+        # As if BlueZ still held a session this client had failed to stop.
+        notifiers.add((sender, path))
+    started.append(path)
     if (sender, path) in notifiers:
         call.return_dbus_error("org.bluez.Error.InProgress", "already notifying")
         return
@@ -107,6 +116,7 @@ def start_notify(sender, path, call):
         call.return_dbus_error("org.bluez.Error.NotConnected", "link is down")
         return
     notifiers.add((sender, path))
+    Gio.bus_watch_name_on_connection(bus, sender, Gio.BusNameWatcherFlags.NONE, None, forget_client)
     if scenario.get("hang_notify"):
         held.append(call)
         return
@@ -119,6 +129,10 @@ def start_notify(sender, path, call):
         notify(path, [value])
     for after_ms, value in scenario.get("later", []):
         GLib.timeout_add(after_ms, lambda value=value: (sender, path) in notifiers and notify(path, [value]))
+    if scenario.get("dies_after_ms"):
+        GLib.timeout_add(scenario["dies_after_ms"], act, "notify_off")
+    for burst in range(scenario.get("flood", 0)):
+        GLib.timeout_add(burst, lambda: [notify(path, [0]) for _ in range(400)] and False)
     if scenario.get("during_notify"):
         GLib.timeout_add(1000, act, scenario["during_notify"])
 
@@ -140,6 +154,9 @@ def act(event):
         for flags in ("ReleaseName", "RequestName"):
             args = GLib.Variant("(s)", ("org.bluez",)) if flags == "ReleaseName" else GLib.Variant("(su)", ("org.bluez", 0))
             bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", flags, args, None, 0, -1, None)
+    elif event == "notify_off":
+        for _, path in notifiers:
+            changed("org.bluez.GattCharacteristic1", "Notifying", False, path=path)
     elif event == "unrelated":
         changed("org.bluez.Device1", "Connected", False, path=DEVICE[:-1] + "2")
         changed("org.bluez.Bearer.BREDR1", "Connected", False)
@@ -220,6 +237,12 @@ def on_call(_bus, sender, path, _interface, method, args, call):
         call.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects(),)))
     elif method == "WriteValue":
         write_value(path, args, call)
+    elif method == "StopNotify" and scenario.get("stop") == "unanswered":
+        notifiers.discard((sender, path))
+        held.append(call)
+    elif method == "StopNotify" and scenario.get("stop") == "refused":
+        call.return_dbus_error("org.bluez.Error.Failed", "scripted refusal")
+        scenario["stop"] = None
     elif method == "StopNotify":
         if (sender, path) in notifiers:
             # A last value can be on its way when the client stops.

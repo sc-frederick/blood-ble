@@ -3,9 +3,9 @@ Package {
     name: "writes"
     src: "."
     entry: "writes.main"
-    caps: [.Stdio]
+    caps: [.Clock, .Stdio]
     deps: [
         Dep { name: "ble", caps: [] }
-        Dep { name: "ble.testing", caps: [] }
+        Dep { name: "ble.testing", caps: [.Clock] }
     ]
 }

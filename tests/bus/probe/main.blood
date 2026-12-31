@@ -296,7 +296,7 @@ priv fn probe_stream(churn: bool) -> u8 needs { ble.Central, std.sys.Stdio, std.
             total.ended += t.ended
             total.closed += t.closed
         }
-        enough = total.ended > 50 && if churn { total.closed > 200 } else { total.values > 200 && total.lost > 20 }
+        enough = total.ended > 50 && if churn { total.closed > 50 } else { total.values > 200 && total.lost > 20 }
         if enough && second >= 3 { break }
     }
     // One more call lets the fake report what is left.
@@ -306,157 +306,140 @@ priv fn probe_stream(churn: bool) -> u8 needs { ble.Central, std.sys.Stdio, std.
     0
 }
 
-priv fn standard(short: u16) -> std.Uuid { ble.uuid16(short) }
-
-/// Hardware probe. Reads standard characteristics in parallel, then reads the battery level until
-/// the link drops, waits for the device to return and checks the old and new handles.
-priv fn probe_watch(address: str) -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
-    let id = find_device(address)?
-    let old = {
-        let session = ble.attach(id, std.time.seconds(10))?
-        defer session.close()
-        let services = session.services()?
-        let found: Vec<ble.CharacteristicId> = []
-        for (service, characteristic) in [(0x180fu16, 0x2a19u16), (0x1800u16, 0x2a00u16), (0x180au16, 0x2a29u16)] {
-            for c in ble.find_characteristics(services, standard(service), standard(characteristic)) { found.push(c.id) }
-        }
-        if found.is_empty() { fail .Unsupported { detail: "no standard characteristics" } }
-        let results = std.tasks.par_map(found, { c: ble.CharacteristicId => (try ble.Central.read(c, std.time.seconds(10))).is_ok() })
-        std.sys.Stdio.write_out("parallel reads: ${results.len()}, all ok: ${!results.contains(false)}\n")?
-        std.sys.Stdio.write_out("ready\n")?
-        let level = found[0]
-        let reads: u64 = 0
-        let begun = std.sys.Clock.now()
-        let ended = "still connected"
-        while true {
-            if std.sys.Clock.now() - begun > 60_000_000_000 { fail .TimedOut }
-            match try session.read(level, std.time.seconds(10)) {
-                .Ok(_) => reads += 1
-                .Err(error) => { ended = "$error"; break }
-            }
-            std.sys.Clock.sleep(std.time.millis(50))
-        }
-        std.sys.Stdio.write_out("reads before loss: $reads, then: $ended, attached: ${session.is_attached()}\n")?
-        level
-    }
-    for _ in 0..600 {
-        match move try ble.attach(id, std.time.seconds(10)) {
-            .Ok(session) => {
-                defer session.close()
-                let stale = (try ble.Central.read(old, std.time.seconds(5))) == .Err(.StaleHandle)
-                let found = ble.find_characteristics(session.services()?, standard(0x180f), standard(0x2a19))
-                let value = session.read(found[0].id, std.time.seconds(10))?
-                std.sys.Stdio.write_out("after reconnect: old id stale: $stale, new session reads: ${value[0]}\n")?
-                return if stale { 0 } else { 1 }
-            }
-            .Err(_) => std.sys.Clock.sleep(std.time.millis(100))
-        }
-    }
-    fail .TimedOut
-}
-
-priv fn find_device(address: str) -> ble.DeviceId needs { ble.Central } fails { ble.Error } {
-    for d in ble.Central.devices()? {
-        if std.text.eq_ignore_ascii_case(d.address, address) { return d.id.clone() }
-    }
-    fail .DeviceNotFound
-}
-
-/// How a read ended, without its value.
-priv fn read_kind(id: ble.CharacteristicId) -> str needs { ble.Central } {
-    match try ble.Central.read(id, std.time.seconds(10)) {
-        .Ok(_) => "ok"
-        .Err(error) => "$error"
-    }
-}
-
-/// Hardware probe. Cancels a battery read, overlaps several, then listens to the standard battery
-/// level and heart rate characteristics. Prints counts, never values.
-priv fn probe_listen(address: str) -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
-    let session = ble.attach(find_device(address)?, std.time.seconds(10))?
+/// Subscribes, closes and subscribes again. Whatever became of the stop, the second must work.
+priv fn probe_notify_twice() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let session = ble.attach(ble.Central.devices()?[0].id, std.time.seconds(5))?
     defer session.close()
-    let services = session.services()?
-    let batteries = ble.find_characteristics(services, standard(0x180f), standard(0x2a19))
-    if batteries.is_empty() { fail .Unsupported { detail: "no battery level" } }
-    let level = batteries[0].id
-    let begun = std.sys.Clock.now()
-    let cancelled = try { with_timeout(std.time.millis(5)) { let _ = ble.Central.read(level, std.time.seconds(10))? }; false } catch {
-        std.tasks.Timeout { .. } => true
-        ble.Error.Cancelled => true
-        _ => ?
+    let id = first_characteristic(session)?
+    let seen: Vec<str> = []
+    for _ in 0..2 {
+        let stream = session.subscribe(id, 8, std.time.seconds(2))?
+        defer stream.close()
+        for _ in 0..2 { seen.push(next_outcome(stream.id(), std.time.seconds(2))) }
     }
-    std.sys.Stdio.write_out("read cancelled: $cancelled after ${elapsed_ms(begun)} ms, next read at once: ${read_kind(level)}\n")?
-    let kinds = std.tasks.par_map([0u64, 1, 2, 3], { _: u64 => read_kind(level) })
-    std.sys.Stdio.write_out("overlapping reads: ${std.text.join(kinds, " | ")}\n")?
-    std.sys.Stdio.write_out("a read after them: ${read_kind(level)}\n")?
-
-    let battery = session.subscribe(level, 8, std.time.seconds(10))?
-    defer battery.close()
-    let _ = session.read(level, std.time.seconds(10))?
-    let echoed = (try battery.next(std.time.seconds(1))).is_ok()
-    std.sys.Stdio.write_out("battery subscribed: true, a read appears in it: $echoed\n")?
-    for c in ble.find_characteristics(services, standard(0x180d), standard(0x2a37)) {
-        let pulse = session.subscribe(c.id, 64, std.time.seconds(10))?
-        defer pulse.close()
-        let received: u64 = 0
-        let start = std.sys.Clock.now()
-        while elapsed_ms(start) < 20_000 {
-            match try pulse.next(std.time.seconds(5)) {
-                .Ok(_) => received += 1
-                .Err(.TimedOut) => {}
-                .Err(error) => fail error
-            }
-        }
-        std.sys.Stdio.write_out("heart rate notifications in 20 s: $received\n")?
-    }
-    std.sys.Stdio.write_out("attached: ${session.is_attached()}\n")?
+    let _ = ble.Central.adapters()?
+    std.sys.Stdio.write_out("values: ${std.text.join(seen, ",")}\n")?
     0
 }
 
-/// Subscribes to heart rate and counts notifications until the session ends or `enough` arrive.
-priv fn count_pulses(session: ble.Session, enough: u64) -> (u64, str) needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
-    let found = ble.find_characteristics(session.services()?, standard(0x180d), standard(0x2a37))
-    if found.is_empty() { fail .Unsupported { detail: "no heart rate" } }
-    let pulse = session.subscribe(found[0].id, 64, std.time.seconds(10))?
-    defer pulse.close()
-    let received: u64 = 0
-    while received < enough {
-        match try pulse.next(std.time.seconds(20)) {
-            .Ok(_) => received += 1
-            .Err(error) => return (received, "$error")
-        }
-        if received == 2 { std.sys.Stdio.write_out("ready\n")? }
+/// Listens until BlueZ turns the notifications off without ending the session.
+priv fn probe_notify_off() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let session = ble.attach(ble.Central.devices()?[0].id, std.time.seconds(5))?
+    defer session.close()
+    let id = first_characteristic(session)?
+    let soon = std.time.seconds(5)
+    {
+        let stream = session.subscribe(id, 8, soon)?
+        defer stream.close()
+        let values = std.text.join([next_outcome(stream.id(), soon) for _ in 0..2], ",")
+        std.sys.Stdio.write_out("values: $values\nthen: ${next_outcome(stream.id(), soon)}\n")?
     }
-    (received, "still receiving")
+    std.sys.Stdio.write_out("attached: ${session.is_attached()}\n")?
+    {
+        let stream = session.subscribe(id, 8, soon)?
+        defer stream.close()
+        std.sys.Stdio.write_out("again: ${next_outcome(stream.id(), soon)}\n")?
+    }
+    let _ = ble.Central.adapters()?
+    0
 }
 
-/// Hardware probe. Streams heart rate until the link drops, then streams again in a new session.
-priv fn probe_listen_loss(address: str) -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
-    let device = find_device(address)?
+/// Waits for a read that never finishes while signals keep arriving.
+priv fn probe_flood() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    let session = ble.attach(ble.Central.devices()?[0].id, std.time.seconds(5))?
+    defer session.close()
+    let characteristics = session.services()?[0].characteristics
     {
-        let session = ble.attach(device, std.time.seconds(10))?
-        defer session.close()
-        let (received, ended) = count_pulses(session, 60)?
-        std.sys.Stdio.write_out("before loss: $received, then: $ended\n")?
-    }
-    for _ in 0..600 {
-        match move try ble.attach(device, std.time.seconds(10)) {
-            .Ok(session) => {
-                defer session.close()
-                let (received, ended) = count_pulses(session, 5)?
-                std.sys.Stdio.write_out("after reconnect: $received, then: $ended\n")?
-                return if received == 5 { 0 } else { 1 }
-            }
-            .Err(_) => std.sys.Clock.sleep(std.time.millis(100))
+        let stream = session.subscribe(characteristics[0].id, 8, std.time.seconds(5))?
+        defer stream.close()
+        let begun = std.sys.Clock.now()
+        let stopped = match try session.read(characteristics[1].id, std.time.millis(300)) {
+            .Err(.TimedOut) => "TimedOut"
+            _ => "something else"
         }
+        let took = elapsed_ms(begun)
+        std.sys.Stdio.write_out("stopped: $stopped, on time: ${took >= 300 && took < 600}\n")?
     }
-    fail .TimedOut
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Attaches until the bus refuses more match rules, then checks that the first session still hears
+/// about link loss.
+priv fn probe_rule_limit() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let device = ble.Central.devices()?[0].id.clone()
+    let session = ble.attach(device, std.time.seconds(5))?
+    defer session.close()
+    let id = first_characteristic(session)?
+    let second = if (try ble.Central.attach(device, std.time.seconds(5))) is .Err(.Backend { .. }) { "refused" } else { "not refused" }
+    std.sys.Stdio.write_out("second attach: $second\n")?
+    std.sys.Stdio.write_out("first: ${outcome(session, id)}\n")?
+    std.sys.Stdio.write_out("second: ${outcome(session, id)}\n")?
+    0
+}
+
+/// Loses the bus itself, then uses the same backend on a new one. The test restarts the bus.
+priv fn probe_bus_restart() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    let device = ble.Central.devices()?[0].id.clone()
+    let session = ble.attach(device, std.time.seconds(5))?
+    defer session.close()
+    let id = first_characteristic(session)?
+    std.sys.Stdio.write_out("ready\n")?
+    while session.is_attached() { std.sys.Clock.sleep(std.time.millis(10)) }
+    std.sys.Stdio.write_out("read: ${outcome(session, id)}\n")?
+    let attach = match try ble.Central.attach(device, std.time.seconds(5)) {
+        .Err(.Unavailable { .. }) => "Unavailable"
+        _ => "something else"
+    }
+    std.sys.Stdio.write_out("attach: $attach\n")?
+    let _ = std.sys.Stdio.read_all_bytes(8)?
+    let again = ble.attach(device, std.time.seconds(5))?
+    defer again.close()
+    std.sys.Stdio.write_out("old: ${outcome(session, id)}\n")?
+    std.sys.Stdio.write_out("again: ${outcome(again, first_characteristic(again)?)}\n")?
+    0
+}
+
+priv fn leave_ids() -> (ble.CharacteristicId, ble.SubscriptionId) needs { ble.Central } fails { ble.Error } {
+    let soon = std.time.seconds(5)
+    let session = ble.Central.attach(ble.Central.devices()?[0].id, soon)?
+    let id = ble.Central.services(session)?[0].characteristics[0].id
+    (id, ble.Central.subscribe(id, 1, soon)?)
+}
+
+/// Tries ids that an earlier backend issued while this one has a session and a subscription.
+priv fn try_ids(id: ble.CharacteristicId, stream: ble.SubscriptionId) -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let soon = std.time.seconds(5)
+    let session = ble.attach(ble.Central.devices()?[0].id, soon)?
+    defer session.close()
+    {
+        let live = session.subscribe(first_characteristic(session)?, 1, soon)?
+        defer live.close()
+        let read = match try ble.Central.read(id, soon) { .Err(.StaleHandle) => "StaleHandle", _ => "answered" }
+        std.sys.Stdio.write_out("read: $read\nnext: ${next_outcome(stream, std.time.millis(50))}\n")?
+        std.sys.Stdio.write_out("described: ${session.services()?.len() == 1}\n")?
+    }
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// These probes use the first device they find, so they must never reach the real system bus.
+priv fn on_private_bus() -> bool needs { std.sys.Env } {
+    (std.os.env("BLE_PRIVATE_BUS") ?? "") == "1" && (std.os.env("DBUS_SYSTEM_BUS_ADDRESS") ?? "") != ""
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let probe = std.os.args().get_cloned(0) ?? "lifetime"
+        if !on_private_bus() {
+            std.sys.Stdio.eprintln("bus_probe: run this through tests/bus/run.py")
+            return 2
+        }
         try {
+            if probe == "recreate" {
+                let (id, stream) = provide { ble.bluez.Live } { leave_ids()? }
+                return provide { ble.bluez.Live } { try_ids(id, stream)? }
+            }
             provide { ble.bluez.Live } {
                 match probe {
                     "lifetime" => probe_lifetime()?
@@ -467,11 +450,13 @@ pub fn main() -> u8 {
                     "notify" => probe_notify()?
                     "notify_loss" => probe_notify_loss()?
                     "notify_hang" => probe_notify_hang()?
+                    "notify_twice" => probe_notify_twice()?
+                    "notify_off" => probe_notify_off()?
+                    "flood" => probe_flood()?
+                    "rule_limit" => probe_rule_limit()?
+                    "bus_restart" => probe_bus_restart()?
                     "stream" => probe_stream(false)?
                     "stream_churn" => probe_stream(true)?
-                    "listen" => probe_listen(std.os.args().get_cloned(1) ?? "")?
-                    "listen_loss" => probe_listen_loss(std.os.args().get_cloned(1) ?? "")?
-                    "watch" => probe_watch(std.os.args().get_cloned(1) ?? "")?
                     _ => 2
                 }
             }

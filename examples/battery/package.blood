@@ -9,5 +9,5 @@ Package {
         Dep { name: "ble", caps: [] }
         Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
     ]
-    test_deps: [Dep { name: "ble.testing", caps: [] }]
+    test_deps: [Dep { name: "ble.testing", caps: [.Clock] }]
 }

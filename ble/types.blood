@@ -63,12 +63,15 @@ pub struct Device {
     pub services: Vec<std.Uuid>
 }
 
-/// Names one attachment to a device. Never reused while its backend is running.
+/// Names one attachment to a device. Never reused by any backend in the same process.
 @derive(Copy, Eq, Hash, Show)
 pub struct SessionId { priv raw: u64 }
 
-/// Wraps a backend's session number. For backend authors.
-pub fn SessionId.from_raw(raw: u64) -> SessionId { SessionId { raw } }
+/// Creates an id no other session in this process has. For backend authors.
+///
+/// Ids stay unique across backends, so an id kept from a backend that has ended cannot name a
+/// session of its replacement.
+pub fn SessionId.fresh() -> SessionId { SessionId { raw: std.sync.next_unique_id() } }
 
 /// The backend's session number.
 pub fn SessionId.raw(id: SessionId) -> u64 { id.raw }
@@ -94,12 +97,12 @@ pub fn CharacteristicId.session(id: CharacteristicId) -> SessionId { id.session 
 /// The backend's position for this characteristic within its session.
 pub fn CharacteristicId.index(id: CharacteristicId) -> u64 { id.index }
 
-/// Names one subscription. Never reused while its backend is running.
+/// Names one subscription. Never reused by any backend in the same process.
 @derive(Copy, Eq, Hash, Show)
 pub struct SubscriptionId { priv raw: u64 }
 
-/// Wraps a backend's subscription number. For backend authors.
-pub fn SubscriptionId.from_raw(raw: u64) -> SubscriptionId { SubscriptionId { raw } }
+/// Creates an id no other subscription in this process has. For backend authors.
+pub fn SubscriptionId.fresh() -> SubscriptionId { SubscriptionId { raw: std.sync.next_unique_id() } }
 
 /// The backend's subscription number.
 pub fn SubscriptionId.raw(id: SubscriptionId) -> u64 { id.raw }

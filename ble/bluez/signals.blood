@@ -54,6 +54,16 @@ priv fn arrival(signal: Signal, characteristic: str) -> Option<Arrival> {
     if invalidated.contains("Value") { .Some(.Lost) } else { .None }
 }
 
+/// Reports whether BlueZ says that notifications from `characteristic` are off.
+priv fn stopped_notifying(signal: Signal, characteristic: str) -> bool {
+    let .PropertiesChanged { path, interface, changed, .. } = signal else { return false }
+    if path != characteristic || interface != GATT_CHARACTERISTIC { return false }
+    for p in changed {
+        if p.name == "Notifying" { return p.value == .Flag(false) }
+    }
+    false
+}
+
 /// Checks the D-Bus object path syntax, which also makes `path` safe inside a match rule.
 priv fn is_object_path(path: str) -> bool {
     if !path.starts_with("/") || path.ends_with("/") { return false }

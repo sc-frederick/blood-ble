@@ -27,7 +27,7 @@ priv fn first_characteristic() -> ble.CharacteristicId needs { ble.Central } fai
 }
 
 test "duplicate UUIDs read their own values" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let found = ble.find_characteristics(session.services()?, ble.uuid16(0x180f), ble.uuid16(0x2a19))
@@ -37,7 +37,7 @@ test "duplicate UUIDs read their own values" {
 }
 
 test "closing a session leaves the device connected and stales its ids" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let old = first_characteristic()?
         assert Control.open_sessions() == 0
         assert Control.is_connected(ADDRESS)
@@ -49,7 +49,7 @@ test "closing a session leaves the device connected and stales its ids" {
 }
 
 test "link loss stales the session and blocks attaching" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let level = session.services()?[0].characteristics[0].id
@@ -68,7 +68,7 @@ test "link loss stales the session and blocks attaching" {
 }
 
 test "scripted failures are used once" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let level = session.services()?[0].characteristics[0].id
@@ -79,7 +79,7 @@ test "scripted failures are used once" {
 }
 
 test "a characteristic without the read property refuses reads" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let result = try session.read(session.services()?[0].characteristics[2].id, soon())
@@ -88,7 +88,7 @@ test "a characteristic without the read property refuses reads" {
 }
 
 test "ids never outlive their session" (seed: u64, mut tape: std.Tape) {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let live: Vec<(ble.SessionId, ble.CharacteristicId)> = []
         let ended: Vec<ble.CharacteristicId> = []
         for _ in 0..30 {
@@ -121,7 +121,7 @@ priv fn notifying(session: ble.Session) -> ble.CharacteristicId needs { ble.Cent
 }
 
 test "notifications arrive in order and an overflow is reported" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         assert !Control.notify(ADDRESS, ble.uuid16(0x2a1b), [0])
@@ -138,7 +138,7 @@ test "notifications arrive in order and an overflow is reported" {
 }
 
 test "one subscription for each characteristic, released on close" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let other = ble.attach(id(), soon())?
@@ -158,7 +158,7 @@ test "one subscription for each characteristic, released on close" {
 }
 
 test "values that arrived before link loss can still be taken" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let stream = session.subscribe(notifying(session)?, 4, soon())?
@@ -174,7 +174,7 @@ test "values that arrived before link loss can still be taken" {
 }
 
 test "a stalled device makes calls time out until it answers" {
-    provide { Sim(sensor()) } {
+    provide { std.sys.Clock.Fixed, Sim(sensor()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let level = session.services()?[0].characteristics[0].id
@@ -255,7 +255,7 @@ priv fn writable() -> Vec<Peripheral> {
 }
 
 test "writes address a single instance and record the bytes and mode in order" {
-    provide { Sim(writable()) } {
+    provide { std.sys.Clock.Fixed, Sim(writable()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let other = ble.attach(id(), soon())?
@@ -278,7 +278,7 @@ test "writes address a single instance and record the bytes and mode in order" {
 }
 
 test "invalid modes, ids and expired deadlines never write or consume scripted failures" {
-    provide { Sim(writable()) } {
+    provide { std.sys.Clock.Fixed, Sim(writable()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let other = ble.attach(id(), soon())?
@@ -302,7 +302,7 @@ test "invalid modes, ids and expired deadlines never write or consume scripted f
 }
 
 test "writes accept empty and maximum values and never split oversized commands" {
-    provide { Sim(writable()) } {
+    provide { std.sys.Clock.Fixed, Sim(writable()) } {
         let session = ble.attach(id(), soon())?
         defer session.close()
         let chars = session.services()?[1].characteristics

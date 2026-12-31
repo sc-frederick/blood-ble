@@ -89,7 +89,7 @@ test "GATT parsing keeps duplicate UUIDs apart and ignores other devices" {
         service(s2, battery),
         characteristic("$s1/char0002", s1, level),
         service(s1, battery),
-    ], DEV, ble.SessionId.from_raw(7))?
+    ], DEV, ble.SessionId.fresh())?
     assert gatt.services.len() == 2
     assert [t.path.clone() for t in gatt.targets] == ["$s1/char0002", "$s2/char0011"]
     let found = ble.find_characteristics(gatt.services, ble.uuid16(0x180f), ble.uuid16(0x2a19))
@@ -106,7 +106,7 @@ test "a property of the wrong type is malformed" {
 }
 
 test "an invalid UUID is malformed" {
-    let result = try parse_gatt([service("$DEV/service0001", "180f")], DEV, ble.SessionId.from_raw(1))
+    let result = try parse_gatt([service("$DEV/service0001", "180f")], DEV, ble.SessionId.fresh())
     assert result is .Err(.Malformed { .. })
 }
 

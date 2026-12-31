@@ -15,7 +15,7 @@ priv fn peripheral(address: str, move levels: Vec<Vec<u8>>) -> ble.testing.Perip
 }
 
 test "prints the level and leaves the device connected" {
-    provide { std.sys.Stdio.Capture, ble.testing.Sim([peripheral(ADDRESS, [[57]])]) } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, ble.testing.Sim([peripheral(ADDRESS, [[57]])]) } {
         run(.None)?
         assert std.sys.Stdio.Capture.stdout_text()?.ends_with("Battery: 57%\n")
         assert ble.testing.Control.open_sessions() == 0
@@ -24,7 +24,7 @@ test "prints the level and leaves the device connected" {
 }
 
 test "a failed read still closes the session" {
-    provide { std.sys.Stdio.Capture, ble.testing.Sim([peripheral(ADDRESS, [[57]])]) } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, ble.testing.Sim([peripheral(ADDRESS, [[57]])]) } {
         ble.testing.Control.fail_next_read(.NotConnected)
         let failed = try { run(.None)?; false } catch { ble.Error.NotConnected => true, _ => ? }
         assert failed
@@ -33,7 +33,7 @@ test "a failed read still closes the session" {
 }
 
 test "two matching devices need an explicit choice" {
-    provide { ble.testing.Sim([peripheral(ADDRESS, [[1]]), peripheral("C0:00:00:00:00:0A", [[2]])]) } {
+    provide { std.sys.Clock.Fixed, ble.testing.Sim([peripheral(ADDRESS, [[1]]), peripheral("C0:00:00:00:00:0A", [[2]])]) } {
         let devices = ble.Central.devices()?
         assert (try select(devices, .None)) == .Err(.Ambiguous { count: 2 })
         assert select(devices, .Some("c0:00:00:00:00:0a"))?.raw() == "C0:00:00:00:00:0A"

@@ -8,12 +8,28 @@ priv const LOCAL_CALL_NS: u64 = 5_000_000_000
 priv const WAKE_TOKEN: u64 = 1
 priv const BUS_TOKEN: u64 = 2
 
+/// How many messages one caller handles before others get the lock.
+priv const BATCH: u64 = 128
+
+/// One match rule this connection asked the bus for.
+///
+/// The bus counts identical rules, and two sessions on a device use the same ones. Withdrawing a
+/// rule the bus had refused would take another session's copy, so each is tracked until answered.
+priv struct Rule {
+    id: u64
+    text: str
+    /// The unanswered request, or 0 once the bus accepted the rule.
+    adding: u64
+    /// False if the caller gave up before the bus answered.
+    wanted: bool = true
+}
+
 priv struct LiveSession {
     id: ble.SessionId
     device: str
     gatt: Gatt
-    /// The match rules this session added, which it must withdraw.
-    rules: Vec<str>
+    /// The rules this session relies on.
+    rules: Vec<u64>
 }
 
 /// One subscription. It outlives its session until the application closes it, so that values which
@@ -22,6 +38,12 @@ priv struct Subscription {
     id: ble.SubscriptionId
     session: ble.SessionId
     path: str
+    rule: Option<u64> = .None
+    /// The unanswered `StartNotify`, or 0.
+    starting: u64 = 0
+    started: bool = false
+    /// Values not delivered because they may belong to an earlier subscription.
+    skipped: u64 = 0
     inbox: ble.Inbox
 }
 
@@ -54,11 +76,13 @@ priv struct Waiter {
 /// released with messages pending inside sd-bus, because polling its descriptor would not show them.
 priv struct State {
     bus: Bus
+    /// Why the bus connection is unusable. The next call that needs no session replaces it.
+    broken: Option<ble.Error> = .None
+    rules: Vec<Rule> = []
+    last_rule: u64 = 0
     /// Sessions whose connection is still the one they attached to.
     sessions: Vec<LiveSession> = []
-    last_session: u64 = 0
     subscriptions: Vec<Subscription> = []
-    last_subscription: u64 = 0
     stopping: Vec<Stopping> = []
     waiters: Vec<Waiter>
     last_ticket: u64 = 0
@@ -66,14 +90,16 @@ priv struct State {
     to_wake: Vec<std.sys.Waker>
 }
 
-priv fn state_new(bus: Bus) -> std.sync.Shared<std.sync.Mutex<State>> {
+priv fn state_open() -> std.sync.Shared<std.sync.Mutex<State>> needs { Sys } fails { ble.Error } {
+    let bus = open_bus()?
     std.sync.Shared.new_mutex<State>(State { bus, waiters: Vec.new_linear<Waiter>(), to_wake: Vec.new_linear<std.sys.Waker>() })
 }
 
-/// Frees the state once no operation is running, as at the end of the layer's scope.
-priv fn state_release(move state: std.sync.Shared<std.sync.Mutex<State>>) {
+/// Closes the bus and frees the state once no operation is running, as at the end of the layer's scope.
+priv fn state_release(move state: std.sync.Shared<std.sync.Mutex<State>>) needs { Sys } {
     std.sync.Shared.release_mutex_with(move state) { move st =>
-        let State { waiters, to_wake, .. } = move st
+        let State { bus, broken, waiters, to_wake, .. } = move st
+        if broken.is_some() { abandon_bus(bus) } else { close_bus(bus) }
         Vec.drain_with(move waiters) { move w =>
             let Waiter { waker, .. } = move w
             waker.release()
@@ -96,27 +122,75 @@ priv fn State.awaited(st: State) -> Vec<Awaited> {
         if w.awaiting is .Reply(a) { awaited.push(a) }
     }
     for s in st.stopping { awaited.push(Awaited { cookie: s.cookie, expect: .Nothing }) }
+    for r in st.rules { if r.adding != 0 { awaited.push(Awaited { cookie: r.adding, expect: .Nothing }) } }
     awaited
 }
 
-/// Handles everything that has arrived and records the outcome of each finished call.
-///
-/// Returns what to poll for next, or `.None` if the bus connection is unusable. In that case every
-/// waiting call has failed and every session has ended, because signals may have been missed.
-priv fn State.pump(mut st: State) -> Option<BusInterest> needs { Sys } {
-    while true {
+/// What a caller does after handling messages.
+@derive(Copy)
+priv enum Pumped {
+    /// Everything was handled. Poll before trying again.
+    Drained(BusInterest)
+    /// More may be waiting inside sd-bus, where polling does not show it.
+    More
+    /// The bus connection is unusable. Every waiting call has failed and every session has ended,
+    /// because signals may have been missed.
+    Broken
+}
+
+/// Handles what has arrived, up to [[BATCH]] messages, and records the outcome of finished calls.
+priv fn State.pump(mut st: State) -> Pumped needs { Sys } {
+    for _ in 0..BATCH {
+        if st.broken.is_some() { return .Broken }
         match move try poll_bus(st.bus, st.awaited()) {
-            .Ok(.Idle) => break
+            .Ok(.Idle) => {
+                return match try bus_interest(st.bus) {
+                    .Ok(interest) => .Drained(interest)
+                    .Err(error) => { st.give_up(error); .Broken }
+                }
+            }
             .Ok(.Skipped) => {}
             .Ok(.Replied { cookie, outcome }) => st.settle_reply(cookie, move outcome)
             .Ok(.Signalled(signal)) => st.apply(signal)
-            .Err(error) => { st.fail_all(error); return .None }
+            .Err(error) => st.give_up(error)
         }
     }
-    match try bus_interest(st.bus) {
-        .Ok(interest) => .Some(interest)
-        .Err(error) => { st.fail_all(error); .None }
+    // The caller may leave before it handles the rest, so every other caller has to look.
+    for w in st.waiters { st.to_wake.push_linear(w.waker.share()) }
+    .More
+}
+
+/// Handles queued signals before an operation starts, so that it sees link changes already announced.
+///
+/// Heavy traffic cannot hold a caller here for long. If signals remain, the reply to the operation
+/// still comes after them.
+priv fn State.catch_up(mut st: State) needs { Sys } {
+    for _ in 0..16 {
+        if !(st.pump() is .More) { return }
     }
+}
+
+/// Ends everything that depends on the bus connection.
+priv fn State.give_up(mut st: State, error: ble.Error) {
+    if st.broken.is_some() { return }
+    st.broken = .Some(error.clone())
+    st.sessions.clear()
+    st.stopping.clear()
+    st.rules.clear()
+    for at in 0..st.subscriptions.len() {
+        st.subscriptions[at].inbox.close()
+        st.announce(st.subscriptions[at].id)
+    }
+    for at in 0..st.waiters.len() { st.settle(at, .Err(error.clone())) }
+}
+
+/// Replaces an unusable bus connection. Nothing from the old one survives, so this is safe.
+priv fn State.revive(mut st: State) needs { Sys } fails { ble.Error } {
+    if st.broken.is_none() { return }
+    let bus = open_bus()?
+    abandon_bus(st.bus)
+    st.bus = bus
+    st.broken = .None
 }
 
 priv fn State.settle(mut st: State, at: u64, move outcome: Result<Answer, ble.Error>) {
@@ -125,23 +199,35 @@ priv fn State.settle(mut st: State, at: u64, move outcome: Result<Answer, ble.Er
     st.to_wake.push_linear(st.waiters[at].waker.share())
 }
 
-priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answer, ble.Error>) {
+priv fn State.settle_reply(mut st: State, cookie: u64, move outcome: Result<Answer, ble.Error>) needs { Sys } {
+    // An error means BlueZ has no such notification session, so there is nothing left to stop.
     st.stopping.retain { s => s.cookie != cookie }
+    for at in 0..st.rules.len() {
+        if st.rules[at].adding != cookie { continue }
+        if outcome.is_err() {
+            let _ = try st.rules.remove(at)
+        } else {
+            st.rules[at].adding = 0
+            if !st.rules[at].wanted { st.withdraw(at) }
+        }
+        break
+    }
+    for at in 0..st.subscriptions.len() {
+        if st.subscriptions[at].starting != cookie { continue }
+        st.subscriptions[at].starting = 0
+        st.subscriptions[at].started = outcome.is_ok()
+        // BlueZ handles calls in order, so an earlier stop has taken effect even if unanswered. Some
+        // of the skipped values may then have been new ones.
+        let path = st.subscriptions[at].path.clone()
+        if st.is_stopping(path) { for _ in 0..st.subscriptions[at].skipped { st.subscriptions[at].inbox.lose() } }
+        st.stopping.retain { s => s.path != path }
+        break
+    }
     for at in 0..st.waiters.len() {
         if st.waiters[at].awaiting is .Reply(a) {
             if a.cookie == cookie { st.settle(at, move outcome); return }
         }
     }
-}
-
-priv fn State.fail_all(mut st: State, error: ble.Error) {
-    st.sessions.clear()
-    st.stopping.clear()
-    for at in 0..st.subscriptions.len() {
-        st.subscriptions[at].inbox.close()
-        st.announce(st.subscriptions[at].id)
-    }
-    for at in 0..st.waiters.len() { st.settle(at, .Err(error.clone())) }
 }
 
 priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
@@ -153,9 +239,13 @@ priv fn State.apply(mut st: State, signal: Signal) needs { Sys } {
         if changed { st.settle(at, .Ok(.Done)) }
     }
     for at in 0..st.subscriptions.len() {
+        // Before BlueZ confirms the start, this can still describe an earlier subscription.
+        if st.subscriptions[at].started && stopped_notifying(signal, st.subscriptions[at].path) { st.stop(at) }
+    }
+    for at in 0..st.subscriptions.len() {
         let .Some(arrived) = arrival(signal, st.subscriptions[at].path) else { continue }
         // A leftover value would be followed by a gap nobody could report.
-        if st.is_stopping(st.subscriptions[at].path) { continue }
+        if st.is_stopping(st.subscriptions[at].path) { st.subscriptions[at].skipped += 1; continue }
         match arrived {
             .Received(value) => st.subscriptions[at].inbox.push(value.clone())
             .Lost => st.subscriptions[at].inbox.lose()
@@ -193,11 +283,18 @@ priv fn State.announce(mut st: State, subscription: ble.SubscriptionId) {
 priv fn State.stop(mut st: State, at: u64) needs { Sys } {
     if st.subscriptions[at].inbox.is_closed() { return }
     st.subscriptions[at].inbox.close()
-    let path = st.subscriptions[at].path.clone()
-    // A failure means the bus connection is gone, and BlueZ then ends the notification session.
-    if (try send_stop_notify(st.bus, path)) is .Ok(cookie) { st.stopping.push(Stopping { cookie, path: path.clone() }) }
-    st.unwatch([value_rule(path)])
+    st.stop_notify(st.subscriptions[at].path.clone())
+    if st.subscriptions[at].rule is .Some(rule) { st.drop_rule(rule) }
     st.announce(st.subscriptions[at].id)
+}
+
+priv fn State.stop_notify(mut st: State, path: str) needs { Sys } {
+    if st.broken.is_some() { return }
+    match try send_stop_notify(st.bus, path) {
+        .Ok(cookie) => st.stopping.push(Stopping { cookie, path: path.clone() })
+        // Closing the connection is the only other way to end the notification session.
+        .Err(error) => st.give_up(error)
+    }
 }
 
 /// Ends the session at `at` and fails the calls that depend on it.
@@ -209,14 +306,46 @@ priv fn State.end(mut st: State, at: u64) needs { Sys } {
     for s in 0..st.subscriptions.len() {
         if st.subscriptions[s].session == id { st.stop(s) }
     }
-    if (try st.sessions.remove(at)) is .Ok(ended) { st.unwatch(ended.rules) }
+    if (try st.sessions.remove(at)) is .Ok(ended) {
+        for rule in ended.rules { st.drop_rule(rule) }
+    }
 }
 
-/// Withdraws match rules. A failure means the bus connection is gone, and its rules went with it.
-priv fn State.unwatch(st: State, rules: Vec<str>) needs { Sys } {
-    for rule in rules {
-        if (try send_remove_match(st.bus, rule)).is_err() { return }
+/// Asks the bus for a rule. Release it with [[State.drop_rule]].
+priv fn State.add_rule(mut st: State, text: str, holder: Option<ble.SessionId>, waker: std.sys.Waker) -> (u64, u64) needs { Sys } fails { ble.Error } {
+    let ticket = st.start(.AddMatch { rule: text.clone() }, holder, waker)?
+    let adding: u64 = 0
+    for w in st.waiters {
+        if w.ticket == ticket { if w.awaiting is .Reply(a) { adding = a.cookie } }
     }
+    st.last_rule += 1
+    st.rules.push(Rule { id: st.last_rule, text: text.clone(), adding })
+    (st.last_rule, ticket)
+}
+
+/// Releases a rule. One the bus refused, or that went with an old connection, is already gone.
+priv fn State.drop_rule(mut st: State, id: u64) needs { Sys } {
+    for at in 0..st.rules.len() {
+        if st.rules[at].id != id { continue }
+        if st.rules[at].adding == 0 { st.withdraw(at) } else { st.rules[at].wanted = false }
+        return
+    }
+}
+
+priv fn State.withdraw(mut st: State, at: u64) needs { Sys } {
+    let text = st.rules[at].text.clone()
+    let _ = try st.rules.remove(at)
+    if (try send_remove_match(st.bus, text)) is .Err(error) { st.give_up(error) }
+}
+
+/// Reports whether the bus still applies every one of `rules`.
+priv fn State.has_rules(st: State, rules: Vec<u64>) -> bool {
+    for id in rules {
+        let held = false
+        for r in st.rules { if r.id == id && r.adding == 0 { held = true } }
+        if !held { return false }
+    }
+    true
 }
 
 /// Registers a blocked call. Remove it with [[State.take]] or [[State.forget]].
@@ -231,6 +360,7 @@ priv fn State.start(mut st: State, request: Request, holder: Option<ble.SessionI
     if holder is .Some(session) {
         if st.find(session).is_none() { fail .StaleHandle }
     }
+    if st.broken is .Some(error) { fail error.clone() }
     let awaited = send_request(st.bus, request)?
     st.enlist(.Reply(awaited), holder, waker)
 }
@@ -263,7 +393,7 @@ priv fn State.remove(mut st: State, at: u64) -> Option<Result<Answer, ble.Error>
 
 /// Drain queued link changes before resolving an id. Keep the lock until the call is sent.
 priv fn State.target(mut st: State, id: ble.CharacteristicId) -> Target needs { Sys } fails { ble.Error } {
-    let _ = st.pump()
+    st.catch_up()
     let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
     let .Some(target) = st.sessions[at].gatt.targets.get_cloned(id.index()) else { fail .StaleHandle }
     target
@@ -287,18 +417,43 @@ priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys
 
 /// Reserves the characteristic and starts to collect its values, before BlueZ is asked for any.
 ///
-/// Returns its object path. Every value handled from here on belongs to the session's connection.
-priv fn State.open_subscription(mut st: State, id: ble.CharacteristicId, capacity: u64) -> (ble.SubscriptionId, str) needs { Sys } fails { ble.Error } {
+/// Every value handled from here on belongs to the session's connection.
+priv fn State.open_subscription(mut st: State, id: ble.CharacteristicId, capacity: u64) -> ble.SubscriptionId needs { Sys } fails { ble.Error } {
     let path = st.target(id)?.path
     if !is_object_path(path) { fail .Malformed { detail: "invalid characteristic path" } }
     // BlueZ allows one notification session for each characteristic and bus connection.
     for s in st.subscriptions {
         if s.path == path && !s.inbox.is_closed() { fail .Busy }
     }
-    st.last_subscription += 1
-    let subscription = ble.SubscriptionId.from_raw(st.last_subscription)
+    let subscription = ble.SubscriptionId.fresh()
     st.subscriptions.push(Subscription { id: subscription, session: id.session(), path: path.clone(), inbox: ble.Inbox.new(capacity) })
-    (subscription, path)
+    subscription
+}
+
+priv fn State.subscription(st: State, id: ble.SubscriptionId) -> Option<u64> {
+    for at in 0..st.subscriptions.len() {
+        if st.subscriptions[at].id == id { return .Some(at) }
+    }
+    .None
+}
+
+priv fn State.start_values(mut st: State, id: ble.SubscriptionId, session: ble.SessionId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let .Some(at) = st.subscription(id) else { fail .StaleHandle }
+    let (rule, ticket) = st.add_rule(value_rule(st.subscriptions[at].path), .Some(session), waker)?
+    st.subscriptions[at].rule = .Some(rule)
+    ticket
+}
+
+/// Sends `StartNotify`. With `again`, first stops a notification session BlueZ kept from before.
+priv fn State.start_notify(mut st: State, id: ble.SubscriptionId, session: ble.SessionId, again: bool, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let .Some(at) = st.subscription(id) else { fail .StaleHandle }
+    let path = st.subscriptions[at].path.clone()
+    if again { st.stop_notify(path) }
+    let ticket = st.start(.StartNotify { path }, .Some(session), waker)?
+    for w in st.waiters {
+        if w.ticket == ticket { if w.awaiting is .Reply(a) { st.subscriptions[at].starting = a.cookie } }
+    }
+    ticket
 }
 
 priv fn State.unsubscribe(mut st: State, subscription: ble.SubscriptionId) needs { Sys } {
@@ -318,7 +473,7 @@ priv enum Step { Take(Vec<u8>), Wait { ticket: u64 } }
 ///
 /// A value leaves the inbox only here, on its way to the caller, so a cancelled call loses nothing.
 priv fn State.next(mut st: State, subscription: ble.SubscriptionId, waker: std.sys.Waker) -> Step needs { Sys } fails { ble.Error } {
-    let _ = st.pump()
+    st.catch_up()
     for at in 0..st.subscriptions.len() {
         if st.subscriptions[at].id == subscription {
             if st.subscriptions[at].inbox.take()? is .Some(value) { return .Take(value) }
@@ -329,13 +484,13 @@ priv fn State.next(mut st: State, subscription: ble.SubscriptionId, waker: std.s
 }
 
 priv fn State.services(mut st: State, session: ble.SessionId) -> Vec<ble.Service> needs { Sys } fails { ble.Error } {
-    let _ = st.pump()
+    st.catch_up()
     let .Some(at) = st.find(session) else { fail .StaleHandle }
     st.sessions[at].gatt.services.clone()
 }
 
 priv fn State.is_attached(mut st: State, session: ble.SessionId) -> bool needs { Sys } {
-    let _ = st.pump()
+    st.catch_up()
     st.find(session).is_some()
 }
 
@@ -345,12 +500,13 @@ priv fn State.detach(mut st: State, session: ble.SessionId) needs { Sys } {
 
 /// Records a session for `objects`, unless `change` has seen a signal since before they were
 /// fetched. Another caller may have handled that signal already, so it would otherwise be lost.
-priv fn State.commit(mut st: State, change: u64, objects: Vec<Object>, device: str, rules: Vec<str>) -> Option<ble.SessionId> fails { ble.Error } {
+priv fn State.commit(mut st: State, change: u64, objects: Vec<Object>, device: str, rules: Vec<u64>) -> Option<ble.SessionId> fails { ble.Error } {
     if st.take(change).is_some() { return .None }
     st.forget(change)
-    let id = ble.SessionId.from_raw(st.last_session + 1)
+    // The rules can be gone if the bus connection was replaced in the meantime.
+    if !st.has_rules(rules) { fail .Unavailable { detail: "the system bus connection was lost" } }
+    let id = ble.SessionId.fresh()
     let gatt = parse_gatt(objects, device, id)?
-    st.last_session += 1
     st.sessions.push(LiveSession { id, device: device.clone(), gatt: move gatt, rules: rules.clone() })
     .Some(id)
 }
@@ -398,12 +554,22 @@ priv fn Caller.close(move c: Caller) needs { std.sys.Poll } {
     let _ = try std.sys.Poll.close(mut poller)
 }
 
+/// Fails if the call has to stop now.
+priv fn Caller.check(c: Caller) needs { std.sys.Clock } fails { ble.Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= c.deadline_ns { fail .TimedOut }
+}
+
 /// Sleeps until the bus is ready, this call is woken, its scope is cancelled or its deadline passes.
 priv fn Caller.sleep(mut c: Caller, interest: BusInterest) needs { std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     if std.tasks.scope_cancelled() { fail .Cancelled }
     let now = std.sys.Clock.now()
     if now >= c.deadline_ns { fail .TimedOut }
-    if c.watching != Option.Some(interest) {
+    let until_ns = std.num.min(c.deadline_ns, interest.until_ns)
+    if now >= until_ns { return }
+    if c.watching is .Some(w) && w.fd == interest.fd && w.read == interest.read && w.write == interest.write {
+        // The poller already watches for this.
+    } else {
         let wanted = std.sys.Interest.empty()
         if interest.read { wanted = wanted.with(.Readable) }
         if interest.write { wanted = wanted.with(.Writable) }
@@ -417,26 +583,32 @@ priv fn Caller.sleep(mut c: Caller, interest: BusInterest) needs { std.sys.Clock
         } catch { e => fail poll_failed(e) }
         c.watching = .Some(interest)
     }
-    let _ = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(c.deadline_ns - now)) catch { e => fail poll_failed(e) }
+    let _ = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(until_ns - now)) catch { e => fail poll_failed(e) }
 }
 
 /// Blocks without the lock until call `ticket` finishes. On failure the call is withdrawn.
 priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, ticket: u64) -> Answer needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     while true {
-        let (outcome, interest) = std.sync.Shared.with_mutex(state) { mut st =>
-            let interest = st.pump()
-            (st.take(ticket), interest)
+        let (outcome, pumped) = std.sync.Shared.with_mutex(state) { mut st =>
+            let pumped = st.pump()
+            (st.take(ticket), pumped)
         }
         wake_finished(state)
         if move outcome is .Some(result) { return result? }
         // A finished call wins over a deadline or cancellation that came at the same time.
-        let stopped: Option<ble.Error> = if interest is .Some(ready) {
-            try { caller.sleep(ready)?; .None } catch { e => .Some(e) }
-        } else {
-            .Some(.Unavailable { detail: "the system bus connection closed" })
+        let stopped: Option<ble.Error> = match pumped {
+            .Drained(ready) => try { caller.sleep(ready)?; .None } catch { e => .Some(e) }
+            .More => try { caller.check()?; .None } catch { e => .Some(e) }
+            .Broken => .Some(.Unavailable { detail: "the system bus connection closed" })
         }
         if stopped is .Some(error) {
-            std.sync.Shared.with_mutex(state) { mut st => st.forget(ticket) }
+            // Another caller may have finished this one while it was falling asleep.
+            let late = std.sync.Shared.with_mutex(state) { mut st =>
+                let late = st.take(ticket)
+                if late.is_none() { st.forget(ticket) }
+                late
+            }
+            if move late is .Some(result) { return result? }
             fail error.clone()
         }
     }
@@ -448,6 +620,12 @@ priv fn request(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Calle
     wait_for(state, mut caller, ticket)?
 }
 
+/// Starts an operation that needs no session. It may replace a bus connection that was lost.
+priv fn open_call(state: std.sync.Shared<std.sync.Mutex<State>>, timeout: std.time.Duration) -> Caller needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    std.sync.Shared.with_mutex(state) { mut st => st.revive()? }
+    Caller.open(timeout)?
+}
+
 priv fn fetch_objects(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller) -> Vec<Object> needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     match move request(state, mut caller, .FetchObjects, .None)? {
         .Objects(objects) => objects
@@ -456,35 +634,36 @@ priv fn fetch_objects(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller:
 }
 
 priv fn local_objects(state: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<Object> needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
-    let caller = Caller.open(std.time.nanos(LOCAL_CALL_NS))?
+    let caller = open_call(state, std.time.nanos(LOCAL_CALL_NS))?
     defer Caller.close(move caller)
     fetch_objects(state, mut caller)?
 }
 
-/// Subscribes to `device`. `rules` receives every rule the bus may now hold, even on failure.
-priv fn watch(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, mut rules: Vec<str>) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
-    for rule in watch_rules(device) {
-        let result = try request(state, mut caller, .AddMatch { rule: rule.clone() }, .None)
-        // Withdrawing a refused rule could remove another session's copy. A call that was
-        // abandoned has still been sent, so its rule counts as added.
-        if result is .Ok(_) | .Err(.TimedOut) | .Err(.Cancelled) { rules.push(rule.clone()) }
-        let _ = result?
+/// Subscribes to `device`. `rules` receives every rule to release later, even on failure.
+priv fn watch(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, mut rules: Vec<u64>) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    for text in watch_rules(device) {
+        let (rule, ticket) = std.sync.Shared.with_mutex(state) { mut st => st.add_rule(text, .None, caller.waker)? }
+        rules.push(rule)
+        let _ = wait_for(state, mut caller, ticket)?
     }
 }
 
 priv fn attach(state: std.sync.Shared<std.sync.Mutex<State>>, device_id: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let device = device_id.raw().to_owned()
     if !is_object_path(device) { fail .DeviceNotFound }
-    let caller = Caller.open(timeout)?
+    let caller = open_call(state, timeout)?
     defer Caller.close(move caller)
-    let rules: Vec<str> = []
+    defer wake_finished(state)
+    let rules: Vec<u64> = []
     // Subscribing first means that no change after the snapshot can be missed.
     let joined = try { watch(state, mut caller, device, mut rules)?; join(state, mut caller, device, rules)? }
-    if joined.is_err() { std.sync.Shared.with_mutex(state) { mut st => st.unwatch(rules) } }
+    if joined.is_err() {
+        std.sync.Shared.with_mutex(state) { mut st => for rule in rules { st.drop_rule(rule) } }
+    }
     joined?
 }
 
-priv fn join(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, rules: Vec<str>) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+priv fn join(state: std.sync.Shared<std.sync.Mutex<State>>, mut caller: Caller, device: str, rules: Vec<u64>) -> ble.SessionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     while true {
         let change = std.sync.Shared.with_mutex(state) { mut st => st.enlist(.Change { device: device.clone() }, .None, caller.waker) }
         errdefer forget(state, change)
@@ -528,11 +707,20 @@ priv fn subscribe(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.Charact
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
     defer wake_finished(state)
-    let (subscription, path) = std.sync.Shared.with_mutex(state) { mut st => st.open_subscription(id, capacity)? }
+    let subscription = std.sync.Shared.with_mutex(state) { mut st => st.open_subscription(id, capacity)? }
     // The path is reserved, so withdrawing calls that were refused or abandoned affects nobody else.
     errdefer std.sync.Shared.with_mutex(state) { mut st => st.unsubscribe(subscription) }
-    let _ = request(state, mut caller, .AddMatch { rule: value_rule(path) }, .Some(id.session()))?
-    let _ = request(state, mut caller, .StartNotify { path }, .Some(id.session()))?
+    let rule = std.sync.Shared.with_mutex(state) { mut st => st.start_values(subscription, id.session(), caller.waker)? }
+    let _ = wait_for(state, mut caller, rule)?
+    for again in [false, true] {
+        let start = std.sync.Shared.with_mutex(state) { mut st => st.start_notify(subscription, id.session(), again, caller.waker)? }
+        match try wait_for(state, mut caller, start) {
+            .Ok(_) => break
+            // This backend has no other subscription here, so BlueZ kept one it had failed to stop.
+            .Err(.Busy) => if again { fail .Busy }
+            .Err(error) => fail error
+        }
+    }
     subscription
 }
 
@@ -553,15 +741,14 @@ priv fn next(state: std.sync.Shared<std.sync.Mutex<State>>, subscription: ble.Su
 /// Connects to BlueZ over the system bus.
 ///
 /// Fails with `Error.Unavailable` if there is no system bus. A missing or stopped Bluetooth daemon
-/// is reported by the first operation, and is never started.
+/// is reported by the first operation, and is never started. If the bus connection is lost, every
+/// session ends and the next `attach` or listing opens a new connection.
 ///
 /// Tasks can share this layer. Calls that wait do not hold up other calls, and cancelling a task
 /// scope ends its calls with `Error.Cancelled`. Ending the layer's scope closes only its bus
 /// connection. Devices stay connected.
 pub layer Client: ble.Central needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
-    let bus: Bus = open_bus()?
-    defer close_bus(bus)
-    let state: std.sync.Shared<std.sync.Mutex<State>> = state_new(bus)
+    let state: std.sync.Shared<std.sync.Mutex<State>> = state_open()?
     defer state_release(move state)
 
     fn adapters() -> Vec<ble.Adapter> fails { ble.Error } { parse_adapters(local_objects(state)?)? }

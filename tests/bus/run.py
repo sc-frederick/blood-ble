@@ -60,6 +60,17 @@ CASES += [("keeps streams whole under stress", {"flap": True, "up_ms": [80], "va
 CASES += [("releases streams that close or fail while the link drops", {"flap": True, "up_ms": [12], "values": [[0]] * 4}, 0,
            "wrong: 0, enough: true", None, PROBE, "stream_churn")]
 
+CASES += [("subscribes again after a stop goes unanswered", {"burst": 1, "later": [[300, 9]], "stop": "unanswered"}, 0, "values: 1,9,Overflow { lost: 1 },9\n", None, PROBE, "notify_twice")]
+CASES += [("subscribes again after a stop is refused", {"burst": 1, "later": [[300, 9]], "stop": "refused"}, 0, "values: 1,9,1,9\n", None, PROBE, "notify_twice")]
+CASES += [("replaces a notification session BlueZ kept", {"burst": 1, "later": [[300, 9]], "kept_session": True}, 0, "values: 1,9,1,9\n", None, PROBE, "notify_twice")]
+CASES += [("ends a subscription BlueZ turned off", {"burst": 2, "dies_after_ms": 200}, 0,
+           "values: 1,2\nthen: StaleHandle\nattached: true\nagain: 1\n", None, PROBE, "notify_off")]
+CASES += [("keeps deadlines during a flood of signals", {"flood": 40, "values": [[1], [2]], "hang_at": "0003"}, 0,
+           "stopped: TimedOut, on time: true\n", None, PROBE, "flood")]
+CASES += [("refuses ids from an earlier backend", {}, 0, "read: StaleHandle\nnext: StaleHandle\ndescribed: true\n", None, PROBE, "recreate")]
+CASES += [("keeps a session when the bus refuses more rules", {"after_first_read": "link_loss", "max_rules": 4}, 0,
+           "second attach: refused\nfirst: 57\nsecond: StaleHandle\n", None, PROBE, "rule_limit")]
+
 
 # Every expected WriteValue, in order, including calls whose outcome the client cannot know.
 REQUEST = "0002:request:00ff01"
@@ -82,14 +93,25 @@ CASES += [(f"ignores the late reply after {stop}", {"writes": [REQUEST, "0002:co
            0, "stopped: true, applied: true, busy: true", 1, PROBE, "write_" + stop) for stop in ("timeout", "cancel")]
 
 
+def start_daemon(tmp, max_rules=None):
+    config = os.path.join(tmp, "bus.conf")
+    limit = f'<limit name="max_match_rules_per_connection">{max_rules}</limit>' if max_rules else ""
+    with open(config, "w") as out:
+        out.write(f"""<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:path={tmp}/bus</listen><auth>EXTERNAL</auth>{limit}
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>""")
+    return subprocess.Popen(["dbus-daemon", f"--config-file={config}", "--nofork", "--print-address"], stdout=subprocess.PIPE, text=True)
+
+
 def run_case(case):
     name, scenario, status, expected, reads, program, *args = case if len(case) > 5 else (*case, BATTERY)
     fake = None
     with tempfile.TemporaryDirectory() as tmp:
-        daemon = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address", f"--address=unix:path={tmp}/bus"],
-                                  stdout=subprocess.PIPE, text=True)
+        daemon = start_daemon(tmp, (scenario or {}).get("max_rules"))
         try:
-            env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=daemon.stdout.readline().strip())
+            env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=daemon.stdout.readline().strip(), BLE_PRIVATE_BUS="1")
             log = os.path.join(tmp, "calls")
             open(log, "w").close()
             if scenario is not None:
@@ -112,7 +134,7 @@ def run_case(case):
     output = got.stdout + got.stderr
     if got.returncode != status or expected not in output:
         return name, f"exit {got.returncode}, output:\n{output}"
-    notifies = bool(args) and args[0].startswith(("notify", "stream", "write_overlap"))
+    notifies = bool(args) and args[0].startswith(("notify", "stream", "flood", "recreate", "write_overlap"))
     allowed = {"GetManagedObjects", "ReadValue"}
     if notifies:
         allowed.update(("StartNotify", "StopNotify"))
@@ -126,7 +148,7 @@ def run_case(case):
     stress = args in (["stress"], ["stream"], ["stream_churn"])
     if notifies and notifiers[-1] != 0:
         return name, f"notification sessions leaked: {notifiers[-20:]}"
-    if any(count > (20 if stress else 5 if notifies else 4) for count in rules) or (stress and rules[-1] != 0):
+    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 4) for count in rules) or (stress and rules[-1] != 0):
         return name, f"match rules leaked: {rules[-20:]}"
     if args == ["parallel"] and not 390 < int(output.split("took: ")[1]) < 700:
         return name, f"reads did not overlap:\n{output}"
@@ -139,6 +161,48 @@ def run_case(case):
     return name, None
 
 
+def bus_restart():
+    """Replaces the whole bus while a program holds a connection to it."""
+    name = "opens a new bus connection after losing one"
+    with tempfile.TemporaryDirectory() as tmp:
+        running, address = [], f"unix:path={tmp}/bus"
+        env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address, BLE_PRIVATE_BUS="1")
+
+        def bring_up():
+            running.append(start_daemon(tmp))
+            running[-1].stdout.readline()
+            running.append(subprocess.Popen([sys.executable, os.path.join(HERE, "fake_bluez.py"), "{}", os.path.join(tmp, "calls")],
+                                            stdout=subprocess.PIPE, text=True, env=env))
+            running[-1].stdout.readline()
+
+        def tear_down():
+            while running:
+                process = running.pop()
+                process.kill()
+                process.wait()
+
+        try:
+            bring_up()
+            probe = subprocess.Popen([PROBE, "bus_restart"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            seen = probe.stdout.readline()
+            tear_down()
+            os.unlink(f"{tmp}/bus") if os.path.exists(f"{tmp}/bus") else None
+            seen += probe.stdout.readline() + probe.stdout.readline()
+            bring_up()
+            seen += probe.communicate("go\n", timeout=30)[0]
+        finally:
+            tear_down()
+    ok = probe.returncode == 0 and seen == "ready\nread: StaleHandle\nattach: Unavailable\nold: StaleHandle\nagain: 57\n"
+    return name, None if ok else seen
+
+
+def probe_guard():
+    """The probe picks the first device it sees, so it must never run on the real bus."""
+    env = {k: v for k, v in os.environ.items() if k not in ("BLE_PRIVATE_BUS", "DBUS_SYSTEM_BUS_ADDRESS")}
+    got = subprocess.run([PROBE, "lifetime"], env=env, capture_output=True, text=True, timeout=30)
+    return "the probe refuses the real system bus", None if got.returncode == 2 else got.stdout + got.stderr
+
+
 def no_bus():
     env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/bus")
     got = subprocess.run([BATTERY], env=env, capture_output=True, text=True, timeout=30)
@@ -147,7 +211,7 @@ def no_bus():
 
 
 with ThreadPoolExecutor(8) as pool:
-    results = list(pool.map(run_case, CASES)) + [no_bus()]
+    results = list(pool.map(run_case, CASES)) + [no_bus(), bus_restart(), probe_guard()]
 failed = 0
 for name, problem in results:
     print(f"{'FAIL' if problem else 'ok  '} {name}" + (f"\n{problem}" if problem else ""))

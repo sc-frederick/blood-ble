@@ -22,11 +22,13 @@ priv struct RawMessage { priv raw: u64 }
 pub shareable extern service Sys {
     priv fn open_system(mut out: Option<RawBus>) -> i32 = "sd_bus_open_system"
     priv fn close(bus: RawBus) -> u64 = "sd_bus_flush_close_unref"
+    priv fn abandon(bus: RawBus) -> u64 = "sd_bus_close_unref"
     priv fn send(bus: RawBus, m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_send"
     priv fn send_no_reply(bus: RawBus, m: RawMessage, cookie: Option<std.ffi.MutPtr<u64>>) -> i32 = "sd_bus_send"
     priv fn process(bus: RawBus, mut out: Option<RawMessage>) -> i32 = "sd_bus_process"
     priv fn fd(bus: RawBus) -> i32 = "sd_bus_get_fd"
     priv fn events(bus: RawBus) -> i32 = "sd_bus_get_events"
+    priv fn timeout(bus: RawBus, mut until_us: u64) -> i32 = "sd_bus_get_timeout"
 
     priv fn new_call(bus: RawBus, mut out: Option<RawMessage>, destination: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
     priv fn set_auto_start(m: RawMessage, on: i32) -> i32 = "sd_bus_message_set_auto_start"
@@ -99,6 +101,11 @@ priv fn open_bus() -> Bus needs { Sys } fails { ble.Error } {
 /// Disconnects from the bus. The caller must not use any copy of `bus` afterwards.
 priv fn close_bus(bus: Bus) needs { Sys } {
     let _ = Sys.close(bus.raw)
+}
+
+/// Disconnects from a bus that no longer works, without trying to send what is queued.
+priv fn abandon_bus(bus: Bus) needs { Sys } {
+    let _ = Sys.abandon(bus.raw)
 }
 
 /// Owns one reference to a message.
@@ -202,13 +209,21 @@ priv fn poll_bus(bus: Bus, awaited: Vec<Awaited>) -> Incoming needs { Sys } fail
 
 /// What to poll for before the bus can make progress.
 @derive(Copy, Eq)
-priv struct BusInterest { fd: i32, read: bool, write: bool }
+priv struct BusInterest {
+    fd: i32
+    read: bool
+    write: bool
+    /// When sd-bus wants to run even if nothing arrives, on the monotonic clock.
+    until_ns: u64
+}
 
 /// Fails when the bus connection is unusable. The descriptor belongs to the bus.
 priv fn bus_interest(bus: Bus) -> BusInterest needs { Sys } fails { ble.Error } {
     let fd = check(Sys.fd(bus.raw), "polling the system bus")?
     let events = check(Sys.events(bus.raw), "polling the system bus")?
-    BusInterest { fd, read: events & std.os.POLLIN.to_i32() != 0, write: events & std.os.POLLOUT.to_i32() != 0 }
+    let until_us: u64 = std.u64.MAX
+    check(Sys.timeout(bus.raw, mut until_us), "polling the system bus")?
+    BusInterest { fd, until_ns: until_us.saturating_mul(1000), read: events & std.os.POLLIN.to_i32() != 0, write: events & std.os.POLLOUT.to_i32() != 0 }
 }
 
 priv fn Message.read_answer(m: Message, expect: Expect) -> Answer needs { Sys } fails { ble.Error } {
