@@ -155,35 +155,48 @@ priv fn readiness(objects: [Object], device: str) -> Readiness fails { ble.Error
     .Missing
 }
 
-priv fn parse_properties(flags: Vec<str>) -> ble.Properties {
+priv fn parse_properties(c: Interface) -> ble.Properties fails { ble.Error } {
+    let flags = c.texts("Flags")?
+    // An ATT Write Command has a one-byte opcode and a two-byte handle. Older BlueZ versions
+    // omit MTU, so use the LE minimum until a larger packet size is known.
+    let mtu: u64 = match c.get("MTU") {
+        .Some(.Number(n)) => n
+        .None => 23
+        _ => fail wrong_type(c.name, "MTU")
+    }
     ble.Properties {
         read: flags.contains("read")
         write: flags.contains("write")
         write_without_response: flags.contains("write-without-response")
+        max_write_without_response: std.num.min(mtu.saturating_sub(3), 512)
         notify: flags.contains("notify")
         indicate: flags.contains("indicate")
     }
 }
 
-/// A device's services, and the object path behind each characteristic index.
-priv struct Gatt { services: Vec<ble.Service>, paths: Vec<str> }
+/// The path and write constraints for one characteristic index.
+priv struct Target { path: str, properties: ble.Properties }
+
+/// A device's services and the target behind each characteristic index.
+priv struct Gatt { services: Vec<ble.Service>, targets: Vec<Target> }
 
 /// Reads the GATT tree of `device`, in object path order.
 priv fn parse_gatt(objects: [Object], device: str, session: ble.SessionId) -> Gatt fails { ble.Error } {
     let services: Vec<ble.Service> = []
-    let paths: Vec<str> = []
+    let targets: Vec<Target> = []
     let service_paths = child_paths(objects, GATT_SERVICE, "Device", device)?
     for service_at in service_paths {
         let .Some(s) = objects[service_at].interface(GATT_SERVICE) else { continue }
         let characteristics: Vec<ble.Characteristic> = []
         for at in child_paths(objects, GATT_CHARACTERISTIC, "Service", objects[service_at].path)? {
             let .Some(c) = objects[at].interface(GATT_CHARACTERISTIC) else { continue }
+            let properties = parse_properties(c)?
             characteristics.push(ble.Characteristic {
-                id: ble.CharacteristicId.new(session, paths.len())
+                id: ble.CharacteristicId.new(session, targets.len())
                 uuid: parse_uuid(c.require_text("UUID")?)?
-                properties: parse_properties(c.texts("Flags")?)
+                properties: properties
             })
-            paths.push(objects[at].path.clone())
+            targets.push(Target { path: objects[at].path.clone(), properties })
         }
         services.push(ble.Service {
             uuid: parse_uuid(s.require_text("UUID")?)?
@@ -191,7 +204,7 @@ priv fn parse_gatt(objects: [Object], device: str, session: ble.SessionId) -> Ga
             characteristics: move characteristics
         })
     }
-    Gatt { services: move services, paths: move paths }
+    Gatt { services: move services, targets: move targets }
 }
 
 /// Positions of the objects with `interface` whose `parent` property is `path`, sorted by path.
@@ -210,6 +223,7 @@ priv fn child_paths(objects: [Object], interface: str, parent: str, path: str) -
 priv fn map_error(name: str, detail: str) -> ble.Error {
     match name {
         "org.bluez.Error.NotConnected" => .NotConnected
+        "org.bluez.Error.InvalidValueLength" => .InvalidValueLength
         "org.bluez.Error.InProgress" => .Busy
         "org.bluez.Error.NotSupported" => .Unsupported { detail: detail.clone() }
         "org.bluez.Error.NotPermitted" | "org.bluez.Error.NotAuthorized" => .NotPermitted { detail: detail.clone() }

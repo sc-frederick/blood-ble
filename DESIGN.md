@@ -20,6 +20,12 @@
 
 `attach` takes its snapshot without holding the lock, so another call may handle a disconnect in the meantime. `attach` therefore registers its interest in the device first and starts over if any relevant signal arrived before the session is recorded. The model covers this race too.
 
+**Writes have an explicit mode.** Both backends check the characteristic flags and the 512-byte attribute limit ([Bluetooth Core Specification, Vol 3, Part F](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/attribute-protocol--att-.html), §3.2.9). A Write Command must fit in one ATT packet, so its payload is limited to the MTU minus three bytes for the opcode and handle (§3.4.5.3). The backend uses the MTU in the session snapshot or the LE minimum of 23 bytes. It never splits a command or changes the requested mode.
+
+The BlueZ backend checks for pending link changes, resolves the characteristic and sends one `WriteValue` call under the same lock. It passes the bytes and a `type` option of `request` or `command`. Both wait for a D-Bus reply. Only a request gets a response from the peripheral. BlueZ handles any long write procedure for a request.
+
+A disconnect can race with delivery after the final check. BlueZ has no atomic operation to check a session id and write. Cancelling or timing out removes the waiter, and a late reply cannot complete another call. A failure after sending leaves the effect uncertain, so the backend never replays a write.
+
 **Subscriptions use `StartNotify`.** BlueZ then sends each value as a D-Bus signal, in order with its link loss signals, so the same rules keep values from different connections apart. Other programs can subscribe to the same characteristic. The alternative, `AcquireNotify`, would give a private socket but lock those programs out. The cost is that BlueZ reports a read in the same way as a notification.
 
 Values collect in a `ble.Inbox`, which both backends share so that overflow behaves the same. Collection starts before BlueZ is asked, because the first value can arrive before its reply. A value leaves the inbox only when `next` returns it, so cancelling `next` loses nothing. BlueZ may keep a notification session across a reconnect, so the backend stops it whenever a session ends. After a stop, values for that characteristic are ignored until BlueZ answers, so a new subscription never starts with a leftover value.

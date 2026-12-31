@@ -21,6 +21,7 @@ Package {
             "sd_bus_message_set_auto_start",
             "sd_bus_message_unref",
             "sd_bus_message_append_basic",
+            "sd_bus_message_append_array",
             "sd_bus_message_is_signal",
             "sd_bus_message_get_path",
             "sd_bus_message_open_container",

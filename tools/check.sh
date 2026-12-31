@@ -12,6 +12,8 @@ blood check
 blood lint
 mkdir -p out
 blood build "$mode" battery.main -o out/battery
+blood build "$mode" writes.main -o out/writes
+out/writes
 blood build "$mode" bus_probe.main -o out/bus_probe
 # The two suites share nothing, so they run at the same time.
 # Tests tagged `vm` use virtual time, which `--release` cannot run, so they always run unoptimized.

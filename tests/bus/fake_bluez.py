@@ -15,7 +15,7 @@ scenario = json.loads(sys.argv[1])
 log = open(sys.argv[2], "a", buffering=1)
 
 ADAPTER = "/org/bluez/hci0"
-DEVICE = ADAPTER + "/dev_C0_00_00_00_00_01"
+DEVICE = "/test/write_peripheral" if "writes" in scenario else ADAPTER + "/dev_C0_00_00_00_00_01"
 SERVICE = DEVICE + "/service0001"
 BASE = "-0000-1000-8000-00805f9b34fb"
 XML = """<node>
@@ -23,9 +23,10 @@ XML = """<node>
   <arg type="a{oa{sa{sv}}}" direction="out"/></method></interface>
 <interface name="org.bluez.GattCharacteristic1"><method name="ReadValue">
   <arg type="a{sv}" direction="in"/><arg type="ay" direction="out"/></method>
+  <method name="WriteValue"><arg type="ay" direction="in"/><arg type="a{sv}" direction="in"/></method>
   <method name="StartNotify"/><method name="StopNotify"/></interface>
 </node>"""
-values = scenario.get("values", [[57]])
+values = [[1], [2], [3]] if "writes" in scenario else scenario.get("values", [[57]])
 connected = scenario.get("connected", True)
 resolved = "resolve_after_ms" not in scenario
 reads = 0
@@ -54,6 +55,11 @@ def objects():
     for i in range(len(values)):
         tree[f"{SERVICE}/char{i + 2:04x}"] = {"org.bluez.GattCharacteristic1": {
             "UUID": v("s", (f"0000{link:04x}" if scenario.get("flap") else "00002a19") + BASE), "Service": v("o", SERVICE), "Flags": v("as", ["read"])}}
+        if "writes" in scenario:
+            char = tree[f"{SERVICE}/char{i + 2:04x}"]["org.bluez.GattCharacteristic1"]
+            modes = [["write", "write-without-response"], ["write"], ["write-without-response"]]
+            char["Flags"] = v("as", ["read", *modes[i]])
+            char["MTU"] = v("q", 64)
     return tree
 
 
@@ -177,13 +183,43 @@ def count_rules(client):
     return reply.unpack()[0]["MatchRules"]
 
 
-def on_call(_bus, sender, path, _interface, method, _args, call):
+def write_value(path, args, call):
+    value, options = args.unpack()
+    mode = options.get("type")
+    if len(options) != 1 or mode not in ("request", "command"):
+        call.return_dbus_error("org.bluez.Error.Failed", "expected an explicit write type")
+        return
+    log.write(f"write={path[-4:]}:{mode}:{bytes(value).hex()}\n")
+    if scenario.get("error"):
+        call.return_dbus_error(scenario["error"], "scripted failure")
+        return
+    # Accept the first write but withhold its reply until a second write is pending.
+    if scenario.get("late") and held:
+        held.pop().return_value(None)
+        call.return_dbus_error("org.bluez.Error.InProgress", "second write")
+        return
+    values[int(path[-4:], 16) - 2] = value
+    if scenario.get("late"):
+        held.append(call)
+        return
+    if scenario.get("overlap") and not held:
+        held.append(call)
+        notify(path, value)
+        return
+    if scenario.get("during_write"):
+        act(scenario["during_write"])
+    call.return_value(None)
+
+
+def on_call(_bus, sender, path, _interface, method, args, call):
     global reads
     reads += method == "ReadValue"
     log.write(method + "\n")
     if method == "GetManagedObjects":
         log.write(f"rules={count_rules(sender)}\nnotifiers={len(notifiers)}\n")
         call.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects(),)))
+    elif method == "WriteValue":
+        write_value(path, args, call)
     elif method == "StopNotify":
         if (sender, path) in notifiers:
             # A last value can be on its way when the client stops.

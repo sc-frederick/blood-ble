@@ -241,3 +241,132 @@ test "cancelling a scope ends a waiting call and keeps the subscription" {
         assert stream.next(soon())? == [3]
     }
 }
+
+priv fn writable() -> Vec<Peripheral> {
+    let devices = sensor()
+    devices[0].services.push(Service {
+        uuid: ble.uuid16(0x1800)
+        characteristics: [
+            Characteristic { uuid: ble.uuid16(0x2a00), properties: ble.Properties { read: true, write: true } },
+            Characteristic { uuid: ble.uuid16(0x2a00), properties: ble.Properties { write_without_response: true } },
+        ]
+    })
+    devices
+}
+
+test "writes address a single instance and record the bytes and mode in order" {
+    provide { Sim(writable()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let other = ble.attach(id(), soon())?
+        defer other.close()
+        let chars = session.services()?[1].characteristics
+        let request = chars[0].id
+        let command = chars[1].id
+        let bytes: Vec<u8> = [0, 255, 1]
+        session.write(request, bytes, .WithResponse, soon())?
+        bytes[0] = 4
+        session.write(command, bytes, .WithoutResponse, soon())?
+        assert other.read(other.services()?[1].characteristics[0].id, soon())? == [0, 255, 1]
+        assert (try session.read(command, soon())) is .Err(.Unsupported { .. })
+        assert Control.take_writes() == [
+            Write { characteristic: request, value: [0, 255, 1], mode: .WithResponse },
+            Write { characteristic: command, value: [4, 255, 1], mode: .WithoutResponse },
+        ]
+        assert Control.take_writes().is_empty()
+    }
+}
+
+test "invalid modes, ids and expired deadlines never write or consume scripted failures" {
+    provide { Sim(writable()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let other = ble.attach(id(), soon())?
+        defer other.close()
+        let chars = session.services()?[1].characteristics
+        let request = chars[0].id
+        Control.fail_next_write(.Busy)
+        Control.fail_next_write(.TimedOut)
+        assert (try session.write(request, [1], .WithoutResponse, soon())) is .Err(.Unsupported { .. })
+        assert (try session.write(chars[1].id, [1], .WithResponse, soon())) is .Err(.Unsupported { .. })
+        assert (try other.write(request, [1], .WithResponse, soon())) is .Err(.StaleHandle)
+        assert (try session.write(ble.CharacteristicId.new(session.id(), 100), [1], .WithResponse, soon())) is .Err(.StaleHandle)
+        assert (try session.write(request, [1], .WithResponse, std.time.nanos(0))) is .Err(.TimedOut)
+        assert (try session.write(request, [1], .WithResponse, soon())) is .Err(.Busy)
+        assert (try session.write(request, [1], .WithResponse, soon())) is .Err(.TimedOut)
+        assert session.read(request, soon())?.is_empty()
+        assert Control.take_writes().is_empty()
+        session.write(request, [2], .WithResponse, soon())?
+        assert session.read(request, soon())? == [2]
+    }
+}
+
+test "writes accept empty and maximum values and never split oversized commands" {
+    provide { Sim(writable()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let chars = session.services()?[1].characteristics
+        let request = chars[0].id
+        let command = chars[1].id
+        session.write(request, Vec.filled<u8>(512, 7), .WithResponse, soon())?
+        assert (try session.write(request, Vec.filled<u8>(513, 8), .WithResponse, soon())) is .Err(.InvalidValueLength)
+        assert session.read(request, soon())? == Vec.filled<u8>(512, 7)
+        session.write(request, [], .WithResponse, soon())?
+        assert session.read(request, soon())?.is_empty()
+        session.write(command, Vec.filled<u8>(20, 1), .WithoutResponse, soon())?
+        assert (try session.write(command, Vec.filled<u8>(21, 2), .WithoutResponse, soon())) is .Err(.InvalidValueLength)
+        assert Control.take_writes().len() == 3
+    }
+}
+
+@tag("vm")
+test "stalled writes time out, cancel or end with the session and never replay" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(writable()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let c = session.services()?[1].characteristics[0].id
+        Control.stall(ADDRESS)
+        assert (try session.write(c, [1], .WithResponse, soon())) is .Err(.TimedOut)
+        let long = std.time.seconds(60)
+        let stopped = try { with_timeout(soon()) { ble.Central.write(c, [2], .WithResponse, long)? }; false } catch {
+            std.tasks.Timeout { .. } | ble.Error.Cancelled => true
+            _ => ?
+        }
+        assert stopped
+        let result = scope {
+            let pending = fork { try ble.Central.write(c, [3], .WithResponse, long) }
+            std.tasks.fiber_sleep(1_000_000_000)
+            Control.disconnect(ADDRESS)
+            Control.reconnect(ADDRESS)
+            Control.resume(ADDRESS)
+            pending.join_ok()
+        }
+        assert result is .Err(.StaleHandle)
+        assert (try session.write(c, [4], .WithResponse, soon())) is .Err(.StaleHandle)
+        assert Control.take_writes().is_empty()
+        let fresh = ble.attach(id(), soon())?
+        defer fresh.close()
+        assert fresh.read(fresh.services()?[1].characteristics[0].id, soon())?.is_empty()
+    }
+}
+
+@tag("vm")
+test "closing a different session cannot extend a stalled write past its timeout" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(writable()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let c = session.services()?[1].characteristics[0].id
+        let other = ble.attach(id(), soon())?
+        Control.stall(ADDRESS)
+        let result = scope {
+            let pending = fork { try ble.Central.write(c, [1], .WithResponse, soon()) }
+            std.tasks.fiber_sleep(750_000_000)
+            other.close()
+            std.tasks.fiber_sleep(500_000_000)
+            Control.resume(ADDRESS)
+            pending.join_ok()
+        }
+        assert result is .Err(.TimedOut)
+        assert Control.take_writes().is_empty()
+    }
+}

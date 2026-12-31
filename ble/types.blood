@@ -104,14 +104,40 @@ pub fn SubscriptionId.from_raw(raw: u64) -> SubscriptionId { SubscriptionId { ra
 /// The backend's subscription number.
 pub fn SubscriptionId.raw(id: SubscriptionId) -> u64 { id.raw }
 
+/// Whether the peripheral must acknowledge a write.
+@derive(Copy, Eq, Show)
+pub enum WriteMode {
+    /// Wait for the peripheral's write response.
+    WithResponse
+    /// Send one command. Success means the backend accepted it for delivery.
+    WithoutResponse
+}
+
 /// The operations a characteristic declares.
 @derive(Copy, Eq, Show, Default)
 pub struct Properties {
     pub read: bool = false
     pub write: bool = false
     pub write_without_response: bool = false
+    /// Maximum command payload in bytes. Defaults to the 20 bytes available at the minimum LE MTU.
+    pub max_write_without_response: u64 = 20
     pub notify: bool = false
     pub indicate: bool = false
+}
+
+/// Checks a write against the advertised mode and ATT size limits. The peripheral may impose
+/// a smaller limit. A command must fit in one packet (Core Specification, Vol 3, Part F, §3.4.5).
+pub fn Properties.check_write(p: Properties, mode: WriteMode, length: u64) fails { Error } {
+    match mode {
+        .WithResponse => {
+            if !p.write { fail .Unsupported { detail: "characteristic does not support writes with response" } }
+        }
+        .WithoutResponse => {
+            if !p.write_without_response { fail .Unsupported { detail: "characteristic does not support writes without response" } }
+            if length > p.max_write_without_response { fail .InvalidValueLength }
+        }
+    }
+    if length > 512 { fail .InvalidValueLength }
 }
 
 /// One characteristic instance.

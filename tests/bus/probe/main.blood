@@ -123,17 +123,22 @@ priv fn hammer(device: ble.DeviceId, until_ns: u64) -> Tally needs { ble.Central
 /// Runs four tasks against a link that keeps dropping.
 priv fn probe_stress() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
     let device = ble.Central.devices()?[0].id.clone()
-    let until = std.sys.Clock.now() + 4_000_000_000
-    let tallies = std.tasks.par_map([0u64, 1, 2, 3], { _: u64 => hammer(device, until) })
     let total = Tally { pairs: 0, crossed: 0, ended: 0 }
-    for t in tallies {
-        total.pairs += t.pairs
-        total.crossed += t.crossed
-        total.ended += t.ended
+    // Keep the four-second minimum. On a busy machine gather more samples, as in probe_stream.
+    let enough = false
+    for _ in 0..5 {
+        let until = std.sys.Clock.now() + 4_000_000_000
+        for t in std.tasks.par_map([0u64, 1, 2, 3], { _: u64 => hammer(device, until) }) {
+            total.pairs += t.pairs
+            total.crossed += t.crossed
+            total.ended += t.ended
+        }
+        enough = total.pairs > 50 && total.ended > 50
+        if enough { break }
     }
     // One more call lets the fake report how many match rules are left.
     let _ = ble.Central.adapters()?
-    std.sys.Stdio.write_out("crossed: ${total.crossed}, enough: ${total.pairs > 50 && total.ended > 50}\n")?
+    std.sys.Stdio.write_out("crossed: ${total.crossed}, enough: $enough\n")?
     std.sys.Stdio.write_out("pairs: ${total.pairs}, ended: ${total.ended}\n")?
     0
 }
@@ -455,6 +460,7 @@ pub fn main() -> u8 {
             provide { ble.bluez.Live } {
                 match probe {
                     "lifetime" => probe_lifetime()?
+                    "write" | "write_request" | "write_command" | "write_loss" | "write_overlap" | "write_timeout" | "write_cancel" => probe_write(probe)?
                     "parallel" => probe_parallel()?
                     "cancel" => probe_cancel()?
                     "stress" => probe_stress()?

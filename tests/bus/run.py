@@ -61,6 +61,27 @@ CASES += [("releases streams that close or fail while the link drops", {"flap": 
            "wrong: 0, enough: true", None, PROBE, "stream_churn")]
 
 
+# Every expected WriteValue, in order, including calls whose outcome the client cannot know.
+REQUEST = "0002:request:00ff01"
+COMMAND = "0002:command:00ff01"
+CASES += [
+    ("writes both modes and checks lengths and permissions locally",
+     {"writes": [REQUEST, "0002:command:", "0003:request:" + "ab" * 512, "0004:command:" + "42" * 61]},
+     0, "writes verified", 2, PROBE, "write"),
+    ("keeps notifications and other writes moving, then wakes a pending write on close",
+     {"writes": [REQUEST, "0004:command:02"], "overlap": True},
+     0, "seen: true, other: true, closed: true", 0, PROBE, "write_overlap"),
+    ("rejects a command refused by BlueZ", {"writes": [COMMAND], "error": "org.bluez.Error.NotPermitted"},
+     1, "NotPermitted", 0, PROBE, "write_command"),
+    ("maps a remote length failure", {"writes": [REQUEST], "error": "org.bluez.Error.InvalidValueLength"},
+     1, "InvalidValueLength", 0, PROBE, "write_request"),
+]
+CASES += [(f"never replays a write after {event}", {"writes": [REQUEST], "during_write": event},
+           0, "stale: true", 0, PROBE, "write_loss") for event in ("link_loss", "restart")]
+CASES += [(f"ignores the late reply after {stop}", {"writes": [REQUEST, "0002:command:02"], "late": True},
+           0, "stopped: true, applied: true, busy: true", 1, PROBE, "write_" + stop) for stop in ("timeout", "cancel")]
+
+
 def run_case(case):
     name, scenario, status, expected, reads, program, *args = case if len(case) > 5 else (*case, BATTERY)
     fake = None
@@ -91,8 +112,16 @@ def run_case(case):
     output = got.stdout + got.stderr
     if got.returncode != status or expected not in output:
         return name, f"exit {got.returncode}, output:\n{output}"
-    notifies = bool(args) and args[0].startswith(("notify", "stream"))
-    if (reads is not None and calls.count("ReadValue") != reads) or set(calls) - {"GetManagedObjects", "ReadValue", *(("StartNotify", "StopNotify") if notifies else ())}:
+    notifies = bool(args) and args[0].startswith(("notify", "stream", "write_overlap"))
+    allowed = {"GetManagedObjects", "ReadValue"}
+    if notifies:
+        allowed.update(("StartNotify", "StopNotify"))
+    if scenario and "writes" in scenario:
+        allowed.add("WriteValue")
+        writes = [line[6:] for line in lines if line.startswith("write=")]
+        if writes != scenario["writes"] or calls.count("WriteValue") != len(writes):
+            return name, f"unexpected writes: {writes}"
+    if (reads is not None and calls.count("ReadValue") != reads) or set(calls) - allowed:
         return name, f"unexpected calls: {calls}"
     stress = args in (["stress"], ["stream"], ["stream_churn"])
     if notifies and notifiers[-1] != 0:

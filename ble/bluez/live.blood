@@ -261,11 +261,27 @@ priv fn State.remove(mut st: State, at: u64) -> Option<Result<Answer, ble.Error>
     }
 }
 
-/// Starts a read, if its session is still alive.
-priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+/// Drain queued link changes before resolving an id. Keep the lock until the call is sent.
+priv fn State.target(mut st: State, id: ble.CharacteristicId) -> Target needs { Sys } fails { ble.Error } {
     let _ = st.pump()
     let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
-    let .Some(path) = st.sessions[at].gatt.paths.get_cloned(id.index()) else { fail .StaleHandle }
+    let .Some(target) = st.sessions[at].gatt.targets.get_cloned(id.index()) else { fail .StaleHandle }
+    target
+}
+
+priv fn State.start_write(mut st: State, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, caller: Caller) -> u64 needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let target = st.target(id)?
+    target.properties.check_write(mode, value.len())?
+    // A caller can expire while waiting for the lock or draining signals.
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= caller.deadline_ns { fail .TimedOut }
+    let awaited = send_write(st.bus, target.path, value, mode)?
+    st.enlist(.Reply(awaited), .Some(id.session()), caller.waker)
+}
+
+/// Starts a read, if its session is still alive.
+priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys.Waker) -> u64 needs { Sys } fails { ble.Error } {
+    let path = st.target(id)?.path
     st.start(.Read { path }, .Some(id.session()), waker)?
 }
 
@@ -273,9 +289,7 @@ priv fn State.start_read(mut st: State, id: ble.CharacteristicId, waker: std.sys
 ///
 /// Returns its object path. Every value handled from here on belongs to the session's connection.
 priv fn State.open_subscription(mut st: State, id: ble.CharacteristicId, capacity: u64) -> (ble.SubscriptionId, str) needs { Sys } fails { ble.Error } {
-    let _ = st.pump()
-    let .Some(at) = st.find(id.session()) else { fail .StaleHandle }
-    let .Some(path) = st.sessions[at].gatt.paths.get_cloned(id.index()) else { fail .StaleHandle }
+    let path = st.target(id)?.path
     if !is_object_path(path) { fail .Malformed { detail: "invalid characteristic path" } }
     // BlueZ allows one notification session for each characteristic and bus connection.
     for s in st.subscriptions {
@@ -502,6 +516,14 @@ priv fn read(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.Characterist
     }
 }
 
+priv fn write(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
+    let caller = Caller.open(timeout)?
+    defer Caller.close(move caller)
+    defer wake_finished(state)
+    let ticket = std.sync.Shared.with_mutex(state) { mut st => st.start_write(id, value, mode, caller)? }
+    let _ = wait_for(state, mut caller, ticket)?
+}
+
 priv fn subscribe(state: std.sync.Shared<std.sync.Mutex<State>>, id: ble.CharacteristicId, capacity: u64, timeout: std.time.Duration) -> ble.SubscriptionId needs { Sys, std.sys.Clock, std.sys.Poll } fails { ble.Error } {
     let caller = Caller.open(timeout)?
     defer Caller.close(move caller)
@@ -549,6 +571,9 @@ pub layer Client: ble.Central needs { Sys, std.sys.Clock, std.sys.Poll } fails {
     }
     fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
         ble.bluez.read(state, characteristic, timeout)?
+    }
+    fn write(characteristic: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) fails { ble.Error } {
+        ble.bluez.write(state, characteristic, value, mode, timeout)?
     }
     fn subscribe(characteristic: ble.CharacteristicId, capacity: u64, timeout: std.time.Duration) -> ble.SubscriptionId fails { ble.Error } {
         ble.bluez.subscribe(state, characteristic, capacity, timeout)?

@@ -1,0 +1,44 @@
+/// The Link Loss and Immediate Alert services use the same Alert Level UUID with different modes.
+namespace writes
+
+priv const ADDRESS: str = "C0:00:00:00:00:01"
+priv const LINK_LOSS: u16 = 0x1803
+priv const IMMEDIATE_ALERT: u16 = 0x1802
+priv const ALERT_LEVEL: u16 = 0x2a06
+
+priv fn simulated_service(service: u16, properties: ble.Properties) -> ble.testing.Service {
+    ble.testing.Service {
+        uuid: ble.uuid16(service)
+        characteristics: [ble.testing.Characteristic { uuid: ble.uuid16(ALERT_LEVEL), properties, value: [0] }]
+    }
+}
+
+priv fn alert_level(services: [ble.Service], service: u16) -> ble.CharacteristicId fails { ble.Error } {
+    let found = ble.find_characteristics(services, ble.uuid16(service), ble.uuid16(ALERT_LEVEL))
+    if found.len() != 1 { fail .Unsupported { detail: "expected one Alert Level in this service" } }
+    found[0].id
+}
+
+/// Exercises both write modes entirely in memory.
+pub fn main() fails { ble.Error, std.sys.IoError } {
+    let device = ble.testing.Peripheral {
+        address: ADDRESS
+        services: [
+            simulated_service(LINK_LOSS, ble.Properties { read: true, write: true }),
+            simulated_service(IMMEDIATE_ALERT, ble.Properties { write_without_response: true }),
+        ]
+    }
+    provide { std.sys.Host, ble.testing.Sim([move device]) } {
+        let timeout = std.time.seconds(2)
+        let session = ble.attach(ble.DeviceId.from_raw(ADDRESS), timeout)?
+        defer session.close()
+        let services = session.services()?
+        let loss = alert_level(services, LINK_LOSS)?
+        let immediate = alert_level(services, IMMEDIATE_ALERT)?
+        session.write(loss, [1], .WithResponse, timeout)?
+        session.write(immediate, [2], .WithoutResponse, timeout)?
+        for write in ble.testing.Control.take_writes() {
+            std.sys.Stdio.write_out("Simulated ${write.mode} alert level ${write.value[0]}\n")?
+        }
+    }
+}

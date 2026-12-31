@@ -91,7 +91,7 @@ test "GATT parsing keeps duplicate UUIDs apart and ignores other devices" {
         service(s1, battery),
     ], DEV, ble.SessionId.from_raw(7))?
     assert gatt.services.len() == 2
-    assert gatt.paths == ["$s1/char0002", "$s2/char0011"]
+    assert [t.path.clone() for t in gatt.targets] == ["$s1/char0002", "$s2/char0011"]
     let found = ble.find_characteristics(gatt.services, ble.uuid16(0x180f), ble.uuid16(0x2a19))
     assert found.len() == 2
     assert found[0].id != found[1].id
@@ -114,4 +114,21 @@ test "D-Bus errors map to stable failures" {
     assert map_error("org.bluez.Error.NotConnected", "x") == .NotConnected
     assert map_error("org.freedesktop.DBus.Error.UnknownObject", "x") == .StaleHandle
     assert map_error("org.bluez.Error.Failed", "why") == .Backend { code: "org.bluez.Error.Failed", detail: "why" }
+}
+
+test "write flags are independent and command limits account for the ATT header" {
+    let c = Interface { name: GATT_CHARACTERISTIC, properties: [
+        Property { name: "Flags", value: .Texts(["write-without-response"]) },
+    ] }
+    let command = parse_properties(c)?
+    assert !command.write && command.write_without_response
+    assert command.max_write_without_response == 20
+    c.properties[0].value = .Texts(["write"])
+    c.properties.push(Property { name: "MTU", value: .Number(247) })
+    let request = parse_properties(c)?
+    assert request.write && !request.write_without_response
+    assert request.max_write_without_response == 244
+    c.properties[1].value = .Number(517)
+    assert parse_properties(c)?.max_write_without_response == 512
+    assert map_error("org.bluez.Error.InvalidValueLength", "length") == .InvalidValueLength
 }

@@ -1,0 +1,65 @@
+/// Only the fake exports this path. Never select a real device for a write probe.
+namespace bus_probe
+
+priv fn probe_write(probe: str) -> u8 needs { ble.Central, std.sys.Stdio, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let timeout = std.time.seconds(3)
+    let session = ble.attach(ble.DeviceId.from_raw("/test/write_peripheral"), timeout)?
+    defer session.close()
+    let chars = session.services()?[0].characteristics
+    let id = chars[0].id
+    let bytes: Vec<u8> = [0, 255, 1]
+    match probe {
+        "write" => {
+            session.write(id, bytes, .WithResponse, timeout)?
+            if session.read(id, timeout)? != bytes { return 1 }
+            session.write(id, [], .WithoutResponse, timeout)?
+            if !session.read(id, timeout)?.is_empty() { return 1 }
+            session.write(chars[1].id, Vec.filled<u8>(512, 0xab), .WithResponse, timeout)?
+            session.write(chars[2].id, Vec.filled<u8>(61, 0x42), .WithoutResponse, timeout)?
+            let .Err(.Unsupported { .. }) = try session.write(chars[1].id, bytes, .WithoutResponse, timeout) else { return 1 }
+            let .Err(.Unsupported { .. }) = try session.write(chars[2].id, bytes, .WithResponse, timeout) else { return 1 }
+            let .Err(.InvalidValueLength) = try session.write(id, Vec.filled<u8>(62, 1), .WithoutResponse, timeout) else { return 1 }
+            let .Err(.InvalidValueLength) = try session.write(id, Vec.filled<u8>(513, 1), .WithResponse, timeout) else { return 1 }
+            let .Err(.TimedOut) = try session.write(id, bytes, .WithResponse, std.time.nanos(0)) else { return 1 }
+            std.sys.Stdio.write_out("writes verified\n")?
+        }
+        "write_command" => session.write(id, bytes, .WithoutResponse, timeout)?
+        "write_request" => session.write(id, bytes, .WithResponse, timeout)?
+        "write_loss" => {
+            let .Err(.StaleHandle) = try session.write(id, bytes, .WithResponse, timeout) else { return 1 }
+            let again = try session.write(id, bytes, .WithoutResponse, timeout)
+            std.sys.Stdio.write_out("stale: ${again is .Err(.StaleHandle)}\n")?
+        }
+        "write_overlap" => {
+            let stream = session.subscribe(id, 1, timeout)?
+            defer stream.close()
+            let holder = session.id()
+            let (seen, other, closed) = scope {
+                let pending = fork { try ble.Central.write(id, bytes, .WithResponse, timeout) }
+                // The fake notifies us as soon as it has applied the unanswered write.
+                let seen = (try stream.next(timeout)) == .Ok(bytes.clone())
+                let other = (try session.write(chars[2].id, [2], .WithoutResponse, timeout)).is_ok()
+                ble.Central.detach(holder)
+                (seen, other, pending.join_ok() is .Err(.StaleHandle))
+            }
+            let _ = ble.Central.adapters()?
+            std.sys.Stdio.write_out("seen: $seen, other: $other, closed: $closed\n")?
+        }
+        "write_timeout" | "write_cancel" => {
+            let limit = std.time.millis(200)
+            let stopped = if probe == "write_cancel" {
+                try { with_timeout(limit) { ble.Central.write(id, bytes, .WithResponse, timeout)? }; false } catch {
+                    std.tasks.Timeout { .. } | ble.Error.Cancelled => true
+                    _ => ?
+                }
+            } else {
+                (try session.write(id, bytes, .WithResponse, limit)) is .Err(.TimedOut)
+            }
+            let busy = (try session.write(id, [2], .WithoutResponse, timeout)) is .Err(.Busy)
+            let applied = session.read(id, timeout)? == bytes
+            std.sys.Stdio.write_out("stopped: $stopped, applied: $applied, busy: $busy\n")?
+        }
+        _ => return 2
+    }
+    0
+}

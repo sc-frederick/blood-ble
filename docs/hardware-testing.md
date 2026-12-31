@@ -30,6 +30,15 @@ Subscribing writes the standard setting that turns a characteristic's notificati
 3. Check that the number of heart rate notifications matches the monitor's `Value` changes, and that `Notifying` returns to its earlier state.
 4. To include link loss, run `out/bus_probe listen_loss ADDRESS`. Disconnect and reconnect the device after `ready`. Expect `StaleHandle`, then five notifications in a new session.
 
+## Test writes
+
+Use a dedicated test peripheral with a documented, reversible value. Get permission for the specific characteristic, payload and any restoration write first. The `writes.main` example uses the simulator, and the write probes target only the private fake BlueZ.
+
+1. Record the starting state. Confirm which modes the characteristic advertises.
+2. For each permitted mode, send one approved value with `session.write`. Verify the exact bytes and count at the peripheral. A successful command alone cannot confirm delivery.
+3. If the call fails, inspect the peripheral before deciding what to do. Avoid automatically repeating a write.
+4. Restore the initial state if authorized. Verify that other devices stayed connected. Keep any captures and identifiers out of the repository.
+
 ## Results
 
 | Date | System | Peripheral | Result |
@@ -41,6 +50,7 @@ Subscribing writes the standard setting that turns a characteristic's notificati
 
 ## Not yet tested on hardware
 
+- Writes with and without response.
 - Indications.
 - Losing the link by going out of range. The runs above used an explicit disconnect. Shutting the peripheral in a metal box would test this without walking away.
 - A Bluetooth daemon restart, which would drop every connected device.

@@ -32,6 +32,8 @@ pub shareable extern service Sys {
     priv fn set_auto_start(m: RawMessage, on: i32) -> i32 = "sd_bus_message_set_auto_start"
     priv fn unref(m: RawMessage) -> u64 = "sd_bus_message_unref"
     priv fn append_text(m: RawMessage, kind: u8, text: std.ffi.CStr) -> i32 = "sd_bus_message_append_basic"
+    // Blood passes a byte slice as (pointer, size_t). sd-bus copies it before returning.
+    priv fn append_array(m: RawMessage, kind: u8, value: [u8]) -> i32 = "sd_bus_message_append_array"
     priv fn open_container(m: RawMessage, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_open_container"
     priv fn close_container(m: RawMessage) -> i32 = "sd_bus_message_close_container"
 
@@ -364,6 +366,27 @@ priv fn Bus.new_read_call(bus: Bus, path: str) -> Message needs { Sys } fails { 
     let call = bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "ReadValue")?
     errdefer Message.release(move call)
     call.append_no_options()?
+    call
+}
+
+/// Sends one WriteValue(ay, a{sv}). Even a command needs a D-Bus reply, since BlueZ can reject it.
+priv fn send_write(bus: Bus, path: str, value: [u8], mode: ble.WriteMode) -> Awaited needs { Sys } fails { ble.Error } {
+    Awaited { cookie: bus.send(bus.new_write_call(path, value, mode)?)?, expect: .Nothing }
+}
+
+priv fn Bus.new_write_call(bus: Bus, path: str, value: [u8], mode: ble.WriteMode) -> Message needs { Sys } fails { ble.Error } {
+    let call = bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "WriteValue")?
+    errdefer Message.release(move call)
+    let kind = match mode { .WithResponse => c"request", .WithoutResponse => c"command" }
+    check(Sys.append_array(call.raw, 'y', value), "adding the write value")?
+    check(Sys.open_container(call.raw, 'a', c"{sv}"), "opening write options")?
+    check(Sys.open_container(call.raw, 'e', c"sv"), "opening the type option")?
+    check(Sys.append_text(call.raw, 's', c"type"), "adding the type key")?
+    check(Sys.open_container(call.raw, 'v', c"s"), "opening the type variant")?
+    check(Sys.append_text(call.raw, 's', kind), "adding the write type")?
+    check(Sys.close_container(call.raw), "closing the type variant")?
+    check(Sys.close_container(call.raw), "closing the type option")?
+    check(Sys.close_container(call.raw), "closing write options")?
     call
 }
 

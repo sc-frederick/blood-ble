@@ -2,7 +2,7 @@
 
 A Bluetooth Low Energy central library for [Blood](https://blood-lang.org/). It runs on Linux with BlueZ.
 
-This is an early version. It can list adapters and devices, join an existing connection, list GATT services, read characteristics and receive notifications. It cannot scan, connect or write yet. See the [roadmap](docs/roadmap.md). Blood itself is pre-alpha, so expect breaking changes.
+This is an early version. It can list adapters and devices, join an existing connection, list GATT services, read and write characteristics, and receive notifications and indications. It cannot scan or initiate connections yet. See the [roadmap](docs/roadmap.md). Blood itself is pre-alpha, so expect breaking changes.
 
 ```blood
 fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central } fails { ble.Error } {
@@ -13,6 +13,28 @@ fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central }
     session.read(found[0].id, std.time.seconds(10))?.get_cloned(0)
 }
 ```
+
+### Write a characteristic
+
+Choose one mode for each write. This example uses two different characteristics on a simulated peripheral.
+
+```blood
+session.write(loss, [1], .WithResponse, timeout)?
+session.write(immediate, [2], .WithoutResponse, timeout)?
+```
+
+| Mode | Required property | What success tells you |
+| --- | --- | --- |
+| `.WithResponse` | `write` | The peripheral acknowledged the write. |
+| `.WithoutResponse` | `write_without_response` | The backend accepted the command for delivery. The peripheral sends no acknowledgement. |
+
+Use a positive timeout for either mode. The library rejects unsupported modes with `Unsupported`. An attribute value can hold up to 512 bytes. Commands must also fit within `properties.max_write_without_response`, which defaults to 20 bytes when BlueZ omits the MTU. The peripheral may impose a smaller limit. An invalid size can produce `InvalidValueLength`.
+
+**A failed wait can still leave the device changed.** After a timeout, cancellation or lost connection, check the device state if possible before deciding whether to repeat a write. The library never retries it automatically.
+
+Run `blood run --dev writes.main` to try the [simulator example](examples/writes/main.blood) without hardware. Tests can inspect accepted writes with `ble.testing.Control.take_writes()` and inject a failure with `ble.testing.Control.fail_next_write(error)`.
+
+### Subscribe to a characteristic
 
 To receive notifications or indications, subscribe and take values as they arrive:
 

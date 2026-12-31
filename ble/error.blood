@@ -18,6 +18,8 @@ pub enum Error {
     NotPermitted { detail: str }
     /// The attribute or backend does not support the operation.
     Unsupported { detail: str }
+    /// The value has an invalid length for this characteristic or write mode.
+    InvalidValueLength
     /// Another operation is running on the same attribute.
     Busy
     /// The deadline passed. The operation may still have taken effect.

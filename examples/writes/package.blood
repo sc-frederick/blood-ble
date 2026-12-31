@@ -1,0 +1,11 @@
+/// Writes two simulated Alert Level characteristics. No Bluetooth hardware required.
+Package {
+    name: "writes"
+    src: "."
+    entry: "writes.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "ble", caps: [] }
+        Dep { name: "ble.testing", caps: [] }
+    ]
+}

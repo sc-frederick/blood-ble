@@ -1,5 +1,5 @@
 /// blood-ble: a Bluetooth Low Energy central library, its examples and its test programs.
 Workspace {
-    members: ["ble", "ble/bluez", "ble/testing", "examples/battery", "tests/bus/probe"]
+    members: ["ble", "ble/bluez", "ble/testing", "examples/battery", "examples/writes", "tests/bus/probe"]
     toolchain: "0.0.28"
 }

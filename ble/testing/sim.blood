@@ -22,6 +22,14 @@ pub struct Peripheral {
     pub services: Vec<Service> = []
 }
 
+/// A write accepted by a simulated peripheral, including writes to write-only characteristics.
+@derive(Eq, Show)
+pub struct Write {
+    pub characteristic: ble.CharacteristicId
+    pub value: Vec<u8>
+    pub mode: ble.WriteMode
+}
+
 /// Changes a running simulation from a test.
 pub shareable service Control {
     /// Drops the device's connection and ends its sessions, as real link loss does.
@@ -30,7 +38,11 @@ pub shareable service Control {
     fn reconnect(address: str)
     /// Makes the next read fail with `error`. Queued failures are used in order.
     fn fail_next_read(error: ble.Error)
-    /// Makes the device stop answering. Attaching, reading and subscribing then wait until
+    /// Rejects the next valid write before changing the value. Failures are used in order.
+    fn fail_next_write(error: ble.Error)
+    /// Returns all successful writes in order and clears the record.
+    fn take_writes() -> Vec<Write>
+    /// Makes the device stop answering. Attaching, reading, writing and subscribing then wait until
     /// [[resume]], their timeout, cancellation or a disconnect.
     fn stall(address: str)
     /// Lets the device answer again, including the operations already waiting.
@@ -53,7 +65,11 @@ priv struct SimSubscription { id: ble.SubscriptionId, session: ble.SessionId, pe
 
 /// What a blocked operation waits for.
 @derive(Copy, Eq)
-priv enum Until { Answers { peripheral: u64 }, Arrival { subscription: ble.SubscriptionId } }
+priv enum Until {
+    Attach { peripheral: u64 }
+    Answers { session: ble.SessionId }
+    Arrival { subscription: ble.SubscriptionId }
+}
 
 priv struct Waiter { ticket: u64, until: Until, bell: std.sync.Sink<bool> }
 
@@ -71,12 +87,19 @@ priv struct World {
     sessions: Vec<SimSession> = []
     last_session: u64 = 0
     read_failures: std.VecDeque<ble.Error>
+    write_failures: std.VecDeque<ble.Error>
+    writes: Vec<Write> = []
 }
 
 priv const ADAPTER: str = "sim0"
 
 priv fn world_new(move peripherals: Vec<Peripheral>) -> std.sync.Shared<std.sync.Mutex<World>> {
-    std.sync.Shared.new_mutex<World>(World { peripherals: move peripherals, waiters: Vec.new_linear<Waiter>(), read_failures: std.VecDeque.new<ble.Error>() })
+    std.sync.Shared.new_mutex<World>(World {
+        peripherals: move peripherals
+        waiters: Vec.new_linear<Waiter>()
+        read_failures: std.VecDeque.new<ble.Error>()
+        write_failures: std.VecDeque.new<ble.Error>()
+    })
 }
 
 priv fn world_release(move world: std.sync.Shared<std.sync.Mutex<World>>) {
@@ -160,7 +183,7 @@ priv fn World.devices(w: World) -> Vec<ble.Device> {
 priv fn World.attach(mut w: World, device: ble.DeviceId, bell: std.sync.Channel<bool>) -> Step<ble.SessionId> fails { ble.Error } {
     let .Some(at) = w.find(device.raw()) else { fail .DeviceNotFound }
     if !w.peripherals[at].link.is_attachable() { fail .NotConnected }
-    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { peripheral: at }, bell) } }
+    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Attach { peripheral: at }, bell) } }
     w.last_session += 1
     let id = ble.SessionId.from_raw(w.last_session)
     w.sessions.push(SimSession { id, peripheral: at })
@@ -188,27 +211,39 @@ priv fn World.services(w: World, session: ble.SessionId) -> Vec<ble.Service> fai
 
 priv fn World.read(mut w: World, id: ble.CharacteristicId, bell: std.sync.Channel<bool>) -> Step<Vec<u8>> fails { ble.Error } {
     let at = w.peripheral_of(id.session())?
-    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { peripheral: at }, bell) } }
+    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { session: id.session() }, bell) } }
     if w.read_failures.pop_front() is .Some(error) { fail error.clone() }
-    let c = w.characteristic(at, id.index())?
+    let (service, index) = w.position(at, id.index())?
+    let c = w.peripherals[at].services[service].characteristics[index]
     if !c.properties.read { fail .Unsupported { detail: "characteristic is not readable" } }
-    .Done(c.value)
+    .Done(c.value.clone())
 }
 
-/// A copy of the characteristic at `index`, counting through every service.
-priv fn World.characteristic(w: World, peripheral: u64, index: u64) -> Characteristic fails { ble.Error } {
-    let at: u64 = 0
-    for s in w.peripherals[peripheral].services {
-        for c in s.characteristics {
-            if at == index { return Characteristic { uuid: c.uuid, value: c.value.clone(), properties: c.properties } }
-            at += 1
-        }
+/// Resolves the same flat index assigned by World.services, including duplicate UUIDs.
+priv fn World.position(w: World, peripheral: u64, index: u64) -> (u64, u64) fails { ble.Error } {
+    let remaining = index
+    for s in 0..w.peripherals[peripheral].services.len() {
+        let count = w.peripherals[peripheral].services[s].characteristics.len()
+        if remaining < count { return (s, remaining) }
+        remaining -= count
     }
     fail .StaleHandle
 }
 
+priv fn World.write(mut w: World, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, bell: std.sync.Channel<bool>) -> Step<()> fails { ble.Error } {
+    let at = w.peripheral_of(id.session())?
+    let (s, c) = w.position(at, id.index())?
+    w.peripherals[at].services[s].characteristics[c].properties.check_write(mode, value.len())?
+    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { session: id.session() }, bell) } }
+    if w.write_failures.pop_front() is .Some(error) { fail error.clone() }
+    w.peripherals[at].services[s].characteristics[c].value = value.to_vec()
+    w.writes.push(Write { characteristic: id, value: value.to_vec(), mode })
+    .Done(())
+}
+
 priv fn World.has_uuid(w: World, peripheral: u64, index: u64, uuid: std.Uuid) -> bool {
-    match try w.characteristic(peripheral, index) { .Ok(c) => c.uuid == uuid, .Err(_) => false }
+    let .Ok((s, c)) = try w.position(peripheral, index) else { return false }
+    w.peripherals[peripheral].services[s].characteristics[c].uuid == uuid
 }
 
 priv fn World.subscribe(mut w: World, id: ble.CharacteristicId, capacity: u64, bell: std.sync.Channel<bool>) -> Step<ble.SubscriptionId> fails { ble.Error } {
@@ -216,8 +251,9 @@ priv fn World.subscribe(mut w: World, id: ble.CharacteristicId, capacity: u64, b
     for s in w.subscriptions {
         if s.peripheral == at && s.index == id.index() && !s.inbox.is_closed() { fail .Busy }
     }
-    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { peripheral: at }, bell) } }
-    let properties = w.characteristic(at, id.index())?.properties
+    if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Answers { session: id.session() }, bell) } }
+    let (s, c) = w.position(at, id.index())?
+    let properties = w.peripherals[at].services[s].characteristics[c].properties
     if !properties.notify && !properties.indicate { fail .Unsupported { detail: "characteristic has no notifications or indications" } }
     w.last_subscription += 1
     let subscription = ble.SubscriptionId.from_raw(w.last_subscription)
@@ -263,7 +299,8 @@ priv fn World.end(mut w: World, at: u64) {
             w.ring(.Arrival { subscription: w.subscriptions[s].id })
         }
     }
-    w.ring(.Answers { peripheral: ended.peripheral })
+    // A spurious wake would restart the timeout of another session's pending write.
+    w.ring(.Answers { session: ended.id })
 }
 
 priv fn World.detach(mut w: World, session: ble.SessionId) {
@@ -280,7 +317,10 @@ priv fn World.stall(mut w: World, address: str) {
 priv fn World.resume(mut w: World, address: str) {
     let .Some(at) = w.find(address) else { return }
     w.stalled.retain { s => s != at }
-    w.ring(.Answers { peripheral: at })
+    for session in w.sessions {
+        if session.peripheral == at { w.ring(.Answers { session: session.id }) }
+    }
+    w.ring(.Attach { peripheral: at })
 }
 
 priv fn World.disconnect(mut w: World, address: str) {
@@ -291,7 +331,7 @@ priv fn World.disconnect(mut w: World, address: str) {
         if w.sessions[s].peripheral == at { w.end(s) } else { s += 1 }
     }
     // An attempt to attach may be waiting without a session.
-    w.ring(.Answers { peripheral: at })
+    w.ring(.Attach { peripheral: at })
 }
 
 priv fn World.reconnect(mut w: World, address: str) {
@@ -319,6 +359,20 @@ priv fn read(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.Characterist
         let step = std.sync.Shared.with_mutex(world) { mut w => w.read(id, bell)? }
         match move step {
             .Done(value) => return value
+            .Wait { ticket } => wait(world, bell, ticket, timeout)?
+        }
+    }
+    fail .Cancelled
+}
+
+priv fn write(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) fails { ble.Error } {
+    if timeout.ns <= 0 { fail .TimedOut }
+    let bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move bell)
+    while !std.tasks.scope_cancelled() {
+        let step = std.sync.Shared.with_mutex(world) { mut w => w.write(id, value, mode, bell)? }
+        match move step {
+            .Done(_) => return
             .Wait { ticket } => wait(world, bell, ticket, timeout)?
         }
     }
@@ -377,6 +431,9 @@ pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control {
     fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
         ble.testing.read(world, characteristic, timeout)?
     }
+    fn write(characteristic: ble.CharacteristicId, value: [u8], mode: ble.WriteMode, timeout: std.time.Duration) fails { ble.Error } {
+        ble.testing.write(world, characteristic, value, mode, timeout)?
+    }
     fn subscribe(characteristic: ble.CharacteristicId, capacity: u64, timeout: std.time.Duration) -> ble.SubscriptionId fails { ble.Error } {
         ble.testing.subscribe(world, characteristic, capacity, timeout)?
     }
@@ -400,6 +457,12 @@ pub layer Sim(move peripherals: Vec<Peripheral>): ble.Central, Control {
     }
     fn fail_next_read(error: ble.Error) {
         std.sync.Shared.with_mutex(world) { mut w => w.read_failures.push_back(error.clone()) }
+    }
+    fn fail_next_write(error: ble.Error) {
+        std.sync.Shared.with_mutex(world) { mut w => w.write_failures.push_back(error.clone()) }
+    }
+    fn take_writes() -> Vec<Write> {
+        std.sync.Shared.with_mutex(world) { mut w => std.mem.replace(mut w.writes, []) }
     }
     fn stall(address: str) {
         std.sync.Shared.with_mutex(world) { mut w => w.stall(address) }
