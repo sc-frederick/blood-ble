@@ -26,6 +26,8 @@ pub enum Error {
     Cancelled
     /// The session is closed or the attribute no longer exists. Attach again for new handles.
     StaleHandle
+    /// `lost` notifications were dropped because the application fell behind. The subscription goes on.
+    Overflow { lost: u64 }
     /// The backend sent data that does not follow its documented contract.
     Malformed { detail: str }
     /// Any other failure, with the backend's own error code.

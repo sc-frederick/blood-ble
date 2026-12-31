@@ -20,6 +20,8 @@ priv enum Value {
     Text(str)
     /// An array of strings or object paths.
     Texts(Vec<str>)
+    /// An array of bytes.
+    Bytes(Vec<u8>)
     /// A type this package skips, with its D-Bus signature.
     Skipped(str)
 }

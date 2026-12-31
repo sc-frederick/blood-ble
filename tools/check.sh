@@ -14,7 +14,11 @@ mkdir -p out
 blood build "$mode" battery.main -o out/battery
 blood build "$mode" bus_probe.main -o out/bus_probe
 # The two suites share nothing, so they run at the same time.
-blood test "$mode" & unit=$!
+# Tests tagged `vm` use virtual time, which `--release` cannot run, so they always run unoptimized.
+unit_tests() {
+  if [ "$mode" = --dev ]; then blood test --dev; else blood test --release --skip-tag vm && blood test --dev --tag vm; fi
+}
+unit_tests & unit=$!
 bus=0
 python3 tests/bus/run.py out/battery out/bus_probe || bus=$?
 wait "$unit"

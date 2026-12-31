@@ -4,8 +4,8 @@ namespace ble
 /// A Bluetooth Low Energy central.
 ///
 /// Applications declare `needs { ble.Central }`, and the program's entry provides a backend such
-/// as `ble.bluez.Live`. Prefer [[attach]] over calling `attach` and `detach` here, because its
-/// [[Session]] cannot be forgotten.
+/// as `ble.bluez.Live`. Prefer [[attach]] and [[Session.subscribe]] over the operations here, because
+/// their handles cannot be forgotten.
 ///
 /// Every backend keeps these promises:
 /// - No operation pairs, connects or disconnects a device.
@@ -17,7 +17,12 @@ namespace ble
 /// - Tasks can call operations at the same time. Closing or losing a session fails the reads that
 ///   other tasks have in progress on it.
 /// - Cancelling a task scope ends its waiting operations with `Error.Cancelled`.
-/// - `detach` never waits, so it is safe in a cancelled scope. It accepts a session that has already ended.
+/// - `detach` and `unsubscribe` never wait, so they are safe in a cancelled scope. They accept a
+///   session or subscription that has already ended.
+/// - A subscription delivers values in the order they arrived and never skips one silently. It
+///   never delivers a value from a later connection.
+/// - A subscription ends with its session. Values that had already arrived can still be taken.
+/// - A cancelled or timed out `next` loses no value.
 pub shareable service Central {
     /// Lists local adapters.
     fn adapters() -> Vec<Adapter> fails { Error }
@@ -29,6 +34,15 @@ pub shareable service Central {
     fn services(session: SessionId) -> Vec<Service> fails { Error }
     /// Reads a characteristic's current value from the peripheral.
     fn read(characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { Error }
+    /// Asks the peripheral to send this characteristic's changes, as notifications or indications.
+    ///
+    /// Holds up to `capacity` values until `next` takes them. Fails with `Error.Busy` if this backend
+    /// already has a subscription to the characteristic, from any session.
+    fn subscribe(characteristic: CharacteristicId, capacity: u64, timeout: std.time.Duration) -> SubscriptionId fails { Error }
+    /// Takes the oldest value received, waiting for one if there is none.
+    fn next(subscription: SubscriptionId, timeout: std.time.Duration) -> Vec<u8> fails { Error }
+    /// Ends a subscription and discards values not yet taken. Other programs' subscriptions continue.
+    fn unsubscribe(subscription: SubscriptionId)
     /// Reports whether a session is still usable. The answer can change at any time.
     fn is_attached(session: SessionId) -> bool
     /// Ends a session. The device stays connected.
@@ -58,6 +72,42 @@ pub fn Session.services(s: Session) -> Vec<Service> needs { Central } fails { Er
 pub fn Session.read(s: Session, characteristic: CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Central } fails { Error } {
     if characteristic.session() != s.id { fail .StaleHandle }
     Central.read(characteristic, timeout)?
+}
+
+/// A stream of notifications or indications. Release it with [[Subscription.close]].
+pub linear struct Subscription { priv id: SubscriptionId }
+
+/// Asks the peripheral to send this characteristic's changes, as notifications or indications.
+///
+/// The subscription holds up to `capacity` values, so pick enough for the longest time the
+/// application may go without calling [[Subscription.next]]. A characteristic can have one
+/// subscription at a time, and another attempt fails with `Error.Busy`.
+///
+/// The operating system confirms an indication when it arrives, before the application sees it.
+pub fn Session.subscribe(s: Session, characteristic: CharacteristicId, capacity: u64, timeout: std.time.Duration) -> Subscription needs { Central } fails { Error } {
+    if characteristic.session() != s.id { fail .StaleHandle }
+    let id = Central.subscribe(characteristic, capacity, timeout)?
+    Subscription { id }
+}
+
+/// This subscription's id, which other tasks can pass to `Central.next`.
+pub fn Subscription.id(s: Subscription) -> SubscriptionId { s.id }
+
+/// Takes the oldest value received, waiting for one if there is none.
+///
+/// - `Error.TimedOut` means nothing arrived in time. Call again to keep waiting.
+/// - `Error.Overflow` marks where values were dropped. Later calls return the values after the gap.
+/// - `Error.StaleHandle` means the session ended and every value received before that was taken.
+///
+/// With BlueZ, a read of the same characteristic by any program may also appear here as a value.
+pub fn Subscription.next(s: Subscription, timeout: std.time.Duration) -> Vec<u8> needs { Central } fails { Error } {
+    Central.next(s.id, timeout)?
+}
+
+/// Ends the subscription and discards values not yet taken.
+pub fn Subscription.close(move s: Subscription) needs { Central } {
+    let Subscription { id } = move s
+    Central.unsubscribe(id)
 }
 
 /// Reports whether the session is still usable. After `false`, close it and attach again.

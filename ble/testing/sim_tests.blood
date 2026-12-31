@@ -115,3 +115,129 @@ test "ids never outlive their session" (seed: u64, mut tape: std.Tape) {
         assert Control.is_connected(ADDRESS)
     }
 }
+
+priv fn notifying(session: ble.Session) -> ble.CharacteristicId needs { ble.Central } fails { ble.Error } {
+    session.services()?[0].characteristics[2].id
+}
+
+test "notifications arrive in order and an overflow is reported" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        assert !Control.notify(ADDRESS, ble.uuid16(0x2a1b), [0])
+        let stream = session.subscribe(notifying(session)?, 2, soon())?
+        defer stream.close()
+        for n in 1u8..5 { assert Control.notify(ADDRESS, ble.uuid16(0x2a1b), [n]) }
+        assert stream.next(soon())? == [1]
+        assert stream.next(soon())? == [2]
+        assert (try stream.next(soon())) == .Err(.Overflow { lost: 2 })
+        assert (try stream.next(soon())) == .Err(.TimedOut)
+        Control.notify(ADDRESS, ble.uuid16(0x2a1b), [5])
+        assert stream.next(soon())? == [5]
+    }
+}
+
+test "one subscription for each characteristic, released on close" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let other = ble.attach(id(), soon())?
+        defer other.close()
+        let c = notifying(session)?
+        let first = ble.Central.subscribe(c, 1, soon())?
+        assert (try ble.Central.subscribe(c, 1, soon())) == .Err(.Busy)
+        assert (try ble.Central.subscribe(notifying(other)?, 1, soon())) == .Err(.Busy)
+        ble.Central.unsubscribe(first)
+        assert (try ble.Central.next(first, soon())) == .Err(.StaleHandle)
+        let again = session.subscribe(c, 1, soon())?
+        defer again.close()
+        assert Control.open_subscriptions() == 1
+        let refused = try ble.Central.subscribe(session.services()?[0].characteristics[0].id, 1, soon())
+        assert refused is .Err(.Unsupported { .. })
+    }
+}
+
+test "values that arrived before link loss can still be taken" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let stream = session.subscribe(notifying(session)?, 4, soon())?
+        defer stream.close()
+        Control.notify(ADDRESS, ble.uuid16(0x2a1b), [1])
+        Control.disconnect(ADDRESS)
+        Control.reconnect(ADDRESS)
+        assert !Control.notify(ADDRESS, ble.uuid16(0x2a1b), [2])
+        assert stream.next(soon())? == [1]
+        assert (try stream.next(soon())) == .Err(.StaleHandle)
+        assert Control.open_subscriptions() == 0
+    }
+}
+
+test "a stalled device makes calls time out until it answers" {
+    provide { Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let level = session.services()?[0].characteristics[0].id
+        Control.stall(ADDRESS)
+        assert (try session.read(level, soon())) == .Err(.TimedOut)
+        assert (try ble.Central.attach(id(), soon())) == .Err(.TimedOut)
+        assert (try ble.Central.subscribe(notifying(session)?, 1, soon())) == .Err(.TimedOut)
+        Control.resume(ADDRESS)
+        assert session.read(level, soon())? == [80]
+    }
+}
+
+@tag("vm")
+test "waiting calls end when their device answers, sends, disconnects or closes" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let level = session.services()?[0].characteristics[0].id
+        let stream = ble.Central.subscribe(notifying(session)?, 4, soon())?
+        let long = std.time.seconds(60)
+        let begun = std.sys.Clock.now()
+
+        Control.stall(ADDRESS)
+        let (read, value) = scope {
+            let read = fork { try ble.Central.read(level, long) }
+            let value = fork { try ble.Central.next(stream, long) }
+            std.tasks.fiber_sleep(1_000_000_000)
+            Control.resume(ADDRESS)
+            Control.notify(ADDRESS, ble.uuid16(0x2a1b), [9])
+            (read.join_ok(), value.join_ok())
+        }
+        assert read == .Ok([80])
+        assert value == .Ok([9])
+
+        Control.stall(ADDRESS)
+        let (lost_read, lost_value) = scope {
+            let read = fork { try ble.Central.read(level, long) }
+            let value = fork { try ble.Central.next(stream, long) }
+            std.tasks.fiber_sleep(1_000_000_000)
+            Control.disconnect(ADDRESS)
+            (read.join_ok(), value.join_ok())
+        }
+        assert lost_read == .Err(.StaleHandle)
+        assert lost_value == .Err(.StaleHandle)
+        assert std.sys.Clock.now() - begun < 60_000_000_000
+    }
+}
+
+@tag("vm")
+test "cancelling a scope ends a waiting call and keeps the subscription" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(sensor()) } {
+        let session = ble.attach(id(), soon())?
+        defer session.close()
+        let stream = session.subscribe(notifying(session)?, 4, soon())?
+        defer stream.close()
+        let handle = stream.id()
+        let stopped = try { with_timeout(soon()) { let _ = ble.Central.next(handle, std.time.seconds(60))? }; "value" } catch {
+            std.tasks.Timeout { .. } => "timeout"
+            ble.Error.Cancelled => "cancelled"
+            _ => ?
+        }
+        assert stopped != "value"
+        Control.notify(ADDRESS, ble.uuid16(0x2a1b), [3])
+        assert stream.next(soon())? == [3]
+    }
+}

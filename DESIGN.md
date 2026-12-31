@@ -20,6 +20,10 @@
 
 `attach` takes its snapshot without holding the lock, so another call may handle a disconnect in the meantime. `attach` therefore registers its interest in the device first and starts over if any relevant signal arrived before the session is recorded. The model covers this race too.
 
+**Subscriptions use `StartNotify`.** BlueZ then sends each value as a D-Bus signal, in order with its link loss signals, so the same rules keep values from different connections apart. Other programs can subscribe to the same characteristic. The alternative, `AcquireNotify`, would give a private socket but lock those programs out. The cost is that BlueZ reports a read in the same way as a notification.
+
+Values collect in a `ble.Inbox`, which both backends share so that overflow behaves the same. Collection starts before BlueZ is asked, because the first value can arrive before its reply. A value leaves the inbox only when `next` returns it, so cancelling `next` loses nothing. BlueZ may keep a notification session across a reconnect, so the backend stops it whenever a session ends. After a stop, values for that characteristic are ignored until BlueZ answers, so a new subscription never starts with a leftover value.
+
 **A narrow foreign boundary.** Only `ble/bluez/sd_bus.blood` calls C. It exchanges ordinary Blood values with the rest of the package. Turning BlueZ's objects into `ble` values is pure code.
 
 **Transport detection.** BlueZ's `Device1.Connected` covers Low Energy and Classic together. When BlueZ exposes its per-transport `Bearer` interfaces, the backend uses them. Without them, a random address proves Low Energy and anything else is reported as `Link.Unspecified`.

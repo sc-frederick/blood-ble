@@ -94,6 +94,16 @@ pub fn CharacteristicId.session(id: CharacteristicId) -> SessionId { id.session 
 /// The backend's position for this characteristic within its session.
 pub fn CharacteristicId.index(id: CharacteristicId) -> u64 { id.index }
 
+/// Names one subscription. Never reused while its backend is running.
+@derive(Copy, Eq, Hash, Show)
+pub struct SubscriptionId { priv raw: u64 }
+
+/// Wraps a backend's subscription number. For backend authors.
+pub fn SubscriptionId.from_raw(raw: u64) -> SubscriptionId { SubscriptionId { raw } }
+
+/// The backend's subscription number.
+pub fn SubscriptionId.raw(id: SubscriptionId) -> u64 { id.raw }
+
 /// The operations a characteristic declares.
 @derive(Copy, Eq, Show, Default)
 pub struct Properties {

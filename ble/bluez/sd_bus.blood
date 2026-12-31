@@ -143,6 +143,8 @@ priv enum Request {
     FetchObjects
     /// A characteristic's value from the peripheral. Answered with `Answer.Bytes`.
     Read { path: str }
+    /// Notifications or indications from a characteristic. Answered with `Answer.Done`.
+    StartNotify { path: str }
     /// Delivery of signals that match `rule`. Answered with `Answer.Done`.
     ///
     /// The bus counts rules, so adding one twice needs two removals.
@@ -273,12 +275,12 @@ priv fn Message.text(m: Message, kind: u8) -> str needs { Sys } fails { ble.Erro
     copy_text(at)?
 }
 
-/// Reads the `ay` body of a `ReadValue` reply.
+/// Reads one `ay`.
 priv fn Message.read_bytes(m: Message) -> Vec<u8> needs { Sys } fails { ble.Error } {
     let data: u64 = 0
     let size: u64 = 0
     let found = check(Sys.read_array(m.raw, 'y', mut data, mut size), "decoding a characteristic value")?
-    if found == 0 { fail .Malformed { detail: "ReadValue reply has no value" } }
+    if found == 0 { fail .Malformed { detail: "D-Bus reply has no value" } }
     copy_bytes(data, size)?
 }
 
@@ -323,7 +325,7 @@ priv fn Message.read_variant(m: Message) -> Value needs { Sys } fails { ble.Erro
     if kind != 'v' { fail .Malformed { detail: "D-Bus property is not a variant" } }
     let signature = copy_text(contents)?
     match signature {
-        "b" | "y" | "q" | "u" | "t" | "s" | "o" | "g" | "as" | "ao" => {
+        "b" | "y" | "q" | "u" | "t" | "s" | "o" | "g" | "as" | "ao" | "ay" => {
             provide { std.mem.Arena } { let _ = m.enter('v', c_text(signature)?)? }
             let value = m.read_value(signature)?
             m.exit()?
@@ -338,6 +340,7 @@ priv fn Message.read_variant(m: Message) -> Value needs { Sys } fails { ble.Erro
 
 priv fn Message.read_value(m: Message, signature: str) -> Value needs { Sys } fails { ble.Error } {
     let kind = signature.byte(0)
+    if signature == "ay" { return .Bytes(m.read_bytes()?) }
     if kind == 'a' { return .Texts(m.read_texts(signature.byte(1))?) }
     if kind == 's' || kind == 'o' || kind == 'g' { return .Text(m.text(kind)?) }
     let .Some(word) = m.word(kind)? else { fail .Malformed { detail: "D-Bus property has no value" } }
@@ -352,6 +355,7 @@ priv fn send_request(bus: Bus, request: Request) -> Awaited needs { Sys } fails 
             Awaited { cookie: bus.send(move call)?, expect: .Objects }
         }
         .Read { path } => Awaited { cookie: bus.send(bus.new_read_call(path)?)?, expect: .Bytes }
+        .StartNotify { path } => Awaited { cookie: bus.send(bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "StartNotify")?)?, expect: .Nothing }
         .AddMatch { rule } => Awaited { cookie: bus.send(bus.new_match_call("AddMatch", rule)?)?, expect: .Nothing }
     }
 }
@@ -368,6 +372,14 @@ priv fn send_remove_match(bus: Bus, rule: str) needs { Sys } fails { ble.Error }
     let call = bus.new_match_call("RemoveMatch", rule)?
     defer Message.release(move call)
     let _ = check(Sys.send_no_reply(bus.raw, call.raw, .None), "sending a D-Bus call")?
+}
+
+/// Ends this connection's notification session for a characteristic. [[poll_bus]] returns the reply
+/// under the returned cookie. No value from that session follows it.
+///
+/// BlueZ handles calls in order, so this also undoes a `Request.StartNotify` still in progress.
+priv fn send_stop_notify(bus: Bus, path: str) -> u64 needs { Sys } fails { ble.Error } {
+    bus.send(bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "StopNotify")?)?
 }
 
 priv fn Bus.new_match_call(bus: Bus, member: str, rule: str) -> Message needs { Sys } fails { ble.Error } {

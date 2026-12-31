@@ -1,0 +1,47 @@
+/// The bounded buffer behind every subscription.
+namespace ble
+
+/// Holds values a subscription has received until the application takes them. For backend authors.
+///
+/// Sharing this type gives every backend the same rules. Values come out in order. If values were
+/// dropped, the ones before the gap come out first, then one `Error.Overflow` that counts the
+/// dropped values, then the values after the gap.
+pub struct Inbox {
+    priv values: std.VecDeque<Vec<u8>>
+    priv capacity: u64
+    priv lost: u64
+    priv closed: bool
+}
+
+/// Creates an open inbox for up to `capacity` values. A capacity of 0 counts as 1.
+pub fn Inbox.new(capacity: u64) -> Inbox {
+    Inbox { values: std.VecDeque.new<Vec<u8>>(), capacity: if capacity == 0 { 1 } else { capacity }, lost: 0, closed: false }
+}
+
+/// Adds a value, or drops it if the inbox is full, closed or has a gap that was not reported yet.
+pub fn Inbox.push(mut i: Inbox, move value: Vec<u8>) {
+    if i.closed { return }
+    if i.lost > 0 || i.values.len() >= i.capacity { i.lost += 1 } else { i.values.push_back(move value) }
+}
+
+/// Records that the backend knows of a value it could not deliver.
+pub fn Inbox.lose(mut i: Inbox) { if !i.closed { i.lost += 1 } }
+
+/// Accepts no more values. Those already received can still be taken.
+pub fn Inbox.close(mut i: Inbox) { i.closed = true }
+
+pub fn Inbox.is_closed(i: Inbox) -> bool { i.closed }
+
+/// Takes the oldest value, or returns `.None` if the application has to wait for one.
+///
+/// Fails with `Error.Overflow` at a gap, and with `Error.StaleHandle` once a closed inbox is empty.
+pub fn Inbox.take(mut i: Inbox) -> Option<Vec<u8>> fails { Error } {
+    if i.values.pop_front() is .Some(value) { return .Some(value) }
+    if i.lost > 0 {
+        let lost = i.lost
+        i.lost = 0
+        fail .Overflow { lost }
+    }
+    if i.closed { fail .StaleHandle }
+    .None
+}

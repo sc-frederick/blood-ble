@@ -1,0 +1,56 @@
+namespace ble
+
+test "a gap is reported once, between the values around it" {
+    let inbox = Inbox.new(2)
+    for n in 1u8..6 { inbox.push([n]) }
+    assert inbox.take()? == .Some([1])
+    // The gap is still ahead, so a new value must not appear before it is reported.
+    inbox.push([6])
+    assert inbox.take()? == .Some([2])
+    assert (try inbox.take()) == .Err(.Overflow { lost: 4 })
+    assert inbox.take()? == .None
+    inbox.push([7])
+    assert inbox.take()? == .Some([7])
+}
+
+test "closing keeps what already arrived" {
+    let inbox = Inbox.new(4)
+    inbox.push([1])
+    inbox.close()
+    inbox.push([2])
+    assert inbox.take()? == .Some([1])
+    assert (try inbox.take()) == .Err(.StaleHandle)
+    assert (try inbox.take()) == .Err(.StaleHandle)
+}
+
+test "every value is delivered in order or counted as lost" (seed: u64, mut tape: std.Tape) {
+    let capacity = tape.pick(5)
+    let inbox = Inbox.new(capacity)
+    let sent: u64 = 0
+    let accounted: u64 = 0
+    for _ in 0..tape.pick(60) {
+        if tape.pick(3) > 0 {
+            inbox.push([sent.to_u8()])
+            sent += 1
+        } else {
+            match try inbox.take() {
+                .Ok(.Some(value)) => {
+                    assert value == [accounted.to_u8()]
+                    accounted += 1
+                }
+                .Ok(.None) => assert accounted == sent
+                .Err(.Overflow { lost }) => accounted += lost
+                .Err(_) => assert false
+            }
+        }
+    }
+    inbox.close()
+    while true {
+        match try inbox.take() {
+            .Ok(.Some(value)) => { assert value == [accounted.to_u8()]; accounted += 1 }
+            .Err(.Overflow { lost }) => accounted += lost
+            _ => break
+        }
+    }
+    assert accounted == sent
+}

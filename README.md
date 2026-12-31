@@ -2,7 +2,7 @@
 
 A Bluetooth Low Energy central library for [Blood](https://blood-lang.org/). It runs on Linux with BlueZ.
 
-This is an early version. It can list adapters and devices, join an existing connection, list GATT services and read characteristics. It cannot scan, connect, write or receive notifications yet. See the [roadmap](docs/roadmap.md). Blood itself is pre-alpha, so expect breaking changes.
+This is an early version. It can list adapters and devices, join an existing connection, list GATT services, read characteristics and receive notifications. It cannot scan, connect or write yet. See the [roadmap](docs/roadmap.md). Blood itself is pre-alpha, so expect breaking changes.
 
 ```blood
 fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central } fails { ble.Error } {
@@ -11,6 +11,21 @@ fn first_battery_level(device: ble.DeviceId) -> Option<u8> needs { ble.Central }
     let found = ble.find_characteristics(session.services()?, ble.uuid16(0x180f), ble.uuid16(0x2a19))
     if found.is_empty() { return .None }
     session.read(found[0].id, std.time.seconds(10))?.get_cloned(0)
+}
+```
+
+To receive notifications or indications, subscribe and take values as they arrive:
+
+```blood
+let stream = session.subscribe(id, 64, std.time.seconds(10))?
+defer stream.close()
+while true {
+    match try stream.next(std.time.seconds(30)) {
+        .Ok(value) => handle(value)
+        .Err(.TimedOut) => {}                     // Nothing arrived. Keep waiting.
+        .Err(.Overflow { lost }) => resync(lost)  // The 64-value buffer filled up.
+        .Err(error) => fail error
+    }
 }
 ```
 

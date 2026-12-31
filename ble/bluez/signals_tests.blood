@@ -39,6 +39,17 @@ test "a daemon restart ends every session" {
     assert !ends_session(.OwnerChanged { name: "org.example" }, WATCHED)
 }
 
+test "only a characteristic's own value changes are arrivals" {
+    let path = "$WATCHED/service0001/char0002"
+    let value = Property { name: "Value", value: .Bytes([1, 2]) }
+    let signal = Signal.PropertiesChanged { path: path.clone(), interface: GATT_CHARACTERISTIC, changed: [value], invalidated: [] }
+    assert arrival(signal, path) == .Some(.Received([1, 2]))
+    assert arrival(signal, "${path}0") == .None
+    assert arrival(changed(path, GATT_CHARACTERISTIC, "Notifying", true), path) == .None
+    assert arrival(changed(path, GATT_CHARACTERISTIC, "Value", true), path) == .Some(.Lost)
+    assert arrival(.PropertiesChanged { path: path.clone(), interface: GATT_CHARACTERISTIC, changed: [], invalidated: ["Value"] }, path) == .Some(.Lost)
+}
+
 test "only object paths reach a match rule" {
     assert is_object_path(WATCHED)
     for bad in ["", "/", "dev", "/a/", "/a//b", "/a'b", "/a,member='x'", "/a b", "/é"] {

@@ -48,6 +48,18 @@ CASES += [("cancels one call and keeps others going", {"values": [[1], [2]], "ha
            "stopped: timeout, quick: true\nattached: true\nbeside: true, closed: true, quick: true\n", 3, PROBE, "cancel")]
 CASES += [("never crosses connections under stress", {"flap": True}, 0, "crossed: 0, enough: true", None, PROBE, "stress")]
 
+# 20 values reach a subscription that holds 8. The probe then checks waiting, cancelling and closing.
+CASES += [("delivers notifications and reports an overflow", {"burst": 20, "later": [[700, 21]]}, 0,
+           "held: 1,2,3,4,5,6,7,8\nthen: Overflow { lost: 12 }\nthen: TimedOut\ncancelled: true\nthen: 21\n"
+           "second: Busy\nclosed: StaleHandle\nagain: 1\n", None, PROBE, "notify")]
+CASES += [("ends a subscription on link loss", {"burst": 2, "during_notify": "link_loss"}, 0,
+           "values: 1,2\nthen: StaleHandle\nagain: 1\n", None, PROBE, "notify_loss")]
+CASES += [("withdraws an unanswered subscription", {"hang_notify": True}, 0, "subscribe: TimedOut\nagain: TimedOut\n", None, PROBE, "notify_hang")]
+CASES += [("reports a refused subscription", {"error": "org.bluez.Error.NotSupported"}, 0, "subscribe: Unsupported", None, PROBE, "notify_hang")]
+CASES += [("keeps streams whole under stress", {"flap": True, "up_ms": [80], "values": [[0]] * 4}, 0, "wrong: 0, enough: true", None, PROBE, "stream")]
+CASES += [("releases streams that close or fail while the link drops", {"flap": True, "up_ms": [12], "values": [[0]] * 4}, 0,
+           "wrong: 0, enough: true", None, PROBE, "stream_churn")]
+
 
 def run_case(case):
     name, scenario, status, expected, reads, program, *args = case if len(case) > 5 else (*case, BATTERY)
@@ -68,7 +80,8 @@ def run_case(case):
             got = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=30)
             took = time.monotonic() - start
             lines = open(log).read().split()
-            calls = [line for line in lines if not line.startswith("rules=")]
+            calls = [line for line in lines if "=" not in line]
+            notifiers = [int(line[10:]) for line in lines if line.startswith("notifiers=")]
             rules = [int(line[6:]) for line in lines if line.startswith("rules=")]
         finally:
             for process in (fake, daemon):
@@ -78,10 +91,13 @@ def run_case(case):
     output = got.stdout + got.stderr
     if got.returncode != status or expected not in output:
         return name, f"exit {got.returncode}, output:\n{output}"
-    if (reads is not None and calls.count("ReadValue") != reads) or set(calls) - {"GetManagedObjects", "ReadValue"}:
+    notifies = bool(args) and args[0].startswith(("notify", "stream"))
+    if (reads is not None and calls.count("ReadValue") != reads) or set(calls) - {"GetManagedObjects", "ReadValue", *(("StartNotify", "StopNotify") if notifies else ())}:
         return name, f"unexpected calls: {calls}"
-    stress = args == ["stress"]
-    if any(count > (16 if stress else 4) for count in rules) or (stress and rules[-1] != 0):
+    stress = args in (["stress"], ["stream"], ["stream_churn"])
+    if notifies and notifiers[-1] != 0:
+        return name, f"notification sessions leaked: {notifiers[-20:]}"
+    if any(count > (20 if stress else 5 if notifies else 4) for count in rules) or (stress and rules[-1] != 0):
         return name, f"match rules leaked: {rules[-20:]}"
     if args == ["parallel"] and not 390 < int(output.split("took: ")[1]) < 700:
         return name, f"reads did not overlap:\n{output}"

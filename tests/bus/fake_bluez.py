@@ -22,7 +22,8 @@ XML = """<node>
 <interface name="org.freedesktop.DBus.ObjectManager"><method name="GetManagedObjects">
   <arg type="a{oa{sa{sv}}}" direction="out"/></method></interface>
 <interface name="org.bluez.GattCharacteristic1"><method name="ReadValue">
-  <arg type="a{sv}" direction="in"/><arg type="ay" direction="out"/></method></interface>
+  <arg type="a{sv}" direction="in"/><arg type="ay" direction="out"/></method>
+  <method name="StartNotify"/><method name="StopNotify"/></interface>
 </node>"""
 values = scenario.get("values", [[57]])
 connected = scenario.get("connected", True)
@@ -57,6 +58,10 @@ def objects():
 
 
 held = []
+# (client, path) pairs. As with BlueZ, a client can start each characteristic once, and link loss
+# does not end what it started.
+notifiers = set()
+sequence = 0
 
 
 def emit(path, interface, member, signature, *args):
@@ -70,6 +75,46 @@ def changed(interface, name, value, path=DEVICE):
 
 def removed(path, interface):
     emit("/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", "(oas)", path, [interface])
+
+
+def notify(path, value):
+    emit(path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)",
+         "org.bluez.GattCharacteristic1", {"Value": GLib.Variant("ay", value)}, [])
+    return False
+
+
+def stream():
+    """Sends numbered values on the current connection. Each names its connection."""
+    global sequence
+    sequence += 1
+    if connected:
+        for path in {path for _, path in notifiers}:
+            notify(path, [link >> 8, link & 255, sequence >> 8 & 255, sequence & 255])
+    return True
+
+
+def start_notify(sender, path, call):
+    if (sender, path) in notifiers:
+        call.return_dbus_error("org.bluez.Error.InProgress", "already notifying")
+        return
+    if not connected:
+        call.return_dbus_error("org.bluez.Error.NotConnected", "link is down")
+        return
+    notifiers.add((sender, path))
+    if scenario.get("hang_notify"):
+        held.append(call)
+        return
+    values = list(range(1, scenario.get("burst", 0) + 1))
+    # The first value overtakes the reply, as can happen when the peripheral sends at once.
+    for value in values[:1]:
+        notify(path, [value])
+    call.return_value(None)
+    for value in values[1:]:
+        notify(path, [value])
+    for after_ms, value in scenario.get("later", []):
+        GLib.timeout_add(after_ms, lambda value=value: (sender, path) in notifiers and notify(path, [value]))
+    if scenario.get("during_notify"):
+        GLib.timeout_add(1000, act, scenario["during_notify"])
 
 
 def act(event):
@@ -103,7 +148,7 @@ def flap():
     connected = not connected
     link += connected
     changed("org.bluez.Device1", "Connected", connected)
-    GLib.timeout_add(random.randint(3, 30) if connected else random.randint(0, 3), flap)
+    GLib.timeout_add(random.randint(3, random.choice(scenario.get("up_ms", [30]))) if connected else random.randint(0, 3), flap)
     return False
 
 
@@ -137,10 +182,21 @@ def on_call(_bus, sender, path, _interface, method, _args, call):
     reads += method == "ReadValue"
     log.write(method + "\n")
     if method == "GetManagedObjects":
-        log.write(f"rules={count_rules(sender)}\n")
+        log.write(f"rules={count_rules(sender)}\nnotifiers={len(notifiers)}\n")
         call.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects(),)))
+    elif method == "StopNotify":
+        if (sender, path) in notifiers:
+            # A last value can be on its way when the client stops.
+            if scenario.get("burst"):
+                notify(path, [99])
+            notifiers.remove((sender, path))
+            call.return_value(None)
+        else:
+            call.return_dbus_error("org.bluez.Error.Failed", "No notify session started")
     elif scenario.get("error"):
         call.return_dbus_error(scenario["error"], "scripted failure")
+    elif method == "StartNotify":
+        start_notify(sender, path, call)
     elif scenario.get("hang") or path[-4:] == scenario.get("hang_at"):
         held.append(call)
         if scenario.get("during_read"):
@@ -176,4 +232,5 @@ if not resolved:
     GLib.timeout_add(scenario["resolve_after_ms"], resolve)
 if scenario.get("flap"):
     GLib.timeout_add(20, flap)
+    GLib.timeout_add(2, stream)
 GLib.MainLoop().run()
