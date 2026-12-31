@@ -339,7 +339,9 @@ priv fn map_error(name: str, detail: str) -> ble.Error {
         "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" => .Unavailable { detail: detail.clone() }
         // BlueZ removes attribute objects when a device goes away, so its methods stop existing.
         "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownMethod" => .StaleHandle
-        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout" => .TimedOut
+        "org.freedesktop.DBus.Error.Timeout" => .TimedOut
+        // The bus sends this when the service leaves with a call unanswered. Deadlines are kept here.
+        "org.freedesktop.DBus.Error.NoReply" => .Unavailable { detail: "the Bluetooth service stopped before it answered" }
         _ => .Backend { code: name.clone(), detail: detail.clone() }
     }
 }

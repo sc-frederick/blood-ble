@@ -48,12 +48,12 @@ Use a dedicated test peripheral with a documented, reversible value. Get permiss
 | 2026-12-31 | Same system and build | Same board, random address | Connecting, disconnecting and giving up an attempt all worked. These checks are part of the 115. |
 | 2026-12-31 | Same system and build | The board | `follow` printed battery changes, survived a board reset and printed again after reconnecting. |
 | 2026-12-31 | Same system and build | Commercial LE wearable, bonded | The battery level matched BlueZ. One cancelled read and four overlapping reads worked. 45 heart rate notifications arrived in 20 seconds. Three cycles of disconnect and reconnect, one through a scan, each ended the old ids and gave a working session. Reconnecting took 24 to 40 seconds, mostly BlueZ's service discovery. The device stayed paired and the headset stayed connected. |
+| 2026-12-31 | Same system and build | The board and the wearable, during one restart of the Bluetooth service | A waiting notification call and a waiting scan ended with `StaleHandle` on both devices. The same programs then scanned, reconnected, read and received notifications. A call made while the service was stopping wrongly reported `TimedOut`. It now reports `Unavailable`, which has been tested only with the fake BlueZ. |
 
 ## Not yet tested on hardware
 
 - A release build with scanning and connecting. The release build passes every test against the fake BlueZ.
 - Losing the link by going out of range. Resetting the board drops the link without a goodbye, which is close.
-- A Bluetooth daemon restart, which would drop every connected device.
 - A device with Low Energy and Classic connections at once.
 - Services that change during a connection.
 - Two test peripherals at once.

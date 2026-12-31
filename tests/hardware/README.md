@@ -20,6 +20,8 @@ hw tests/hardware/board.py send '{"cmd": "advertise"}'
 hw tests/hardware/selftest.py
 ```
 
+`run.py out/hw_probe daemon_restart` is separate, because it stops the machine's Bluetooth service for three seconds and drops every device. Get the owner's permission first.
+
 To test the library, build the probe first. Name steps such as `scanning` or `connecting` to run only those.
 
 ```sh

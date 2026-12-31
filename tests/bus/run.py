@@ -143,6 +143,7 @@ down = {"connected": False}
 CASES += [
     ("gives up a cancelled connection and refuses a second attempt", {**down, "link": {"hang": True}, "linked": 0}, 0, "connect: stopped, second: Busy\n", 0, PROBE, "connect_cancel"),
     ("gives up a connection whose services never resolve", {**down, "link": {"never_resolves": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ("reports a service that stops during an attempt", {**down, "link": {"service_stops": True}}, 1, "connect: Unavailable\n", 0, PROBE, "connect_fail"),
     ("reports a device that does not answer", {**down, "link": {"error": "org.bluez.Error.Failed"}, "linked": 0}, 0, "connect: ConnectFailed\n", 0, PROBE, "connect_fail"),
     ("leaves a connection alone when joining it fails", {"connected": True, "resolve_after_ms": 60000, "linked": 1}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
     ("reports a failed attempt", {**down, "link": {"error": "org.bluez.Error.ConnectionAttemptFailed"}}, 0, "connect: ConnectFailed\n", 0, PROBE, "connect_fail"),

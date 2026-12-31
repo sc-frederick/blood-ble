@@ -396,6 +396,44 @@ class Suite:
         self.connected()
         self.move(False)
 
+    def daemon_restart(self):
+        """Stops the Bluetooth service for three seconds. Every device on this machine drops, so this
+        runs only when named. It asks for administrator rights, then reconnects the other devices."""
+        self.connected()
+        self.expect("subscribes before the restart", ("subscribe", NOTIFY, 8, 5000), "subscribed")
+        self.probe("remember", VALUE)
+        scanner = Probe(self.program, self.board.address)
+        scanner("scan", SERVICE, 8, 0)  # Nothing is that close, so this only waits.
+        restart = subprocess.Popen(["pkexec", "sh", "-c", "read go; systemctl stop bluetooth; sleep 3; systemctl start bluetooth"], stdin=subprocess.PIPE, text=True)
+        self.probe.begin("next", NOTIFY, 80000)
+        scanner.begin("sighting", 80000)
+        time.sleep(0.5)
+        restart.stdin.write("\n")
+        restart.stdin.close()
+        self.failed_as("a restart ends a waiting call", self.probe.finish(), "StaleHandle", (400, 79000))
+        self.failed_as("a restart ends a scan", scanner.finish(), "StaleHandle", (400, 79000))
+        self.expect("a restart ends the session", ("attached",), "false")
+        self.fails("the old id is stale", ("read_old",), "StaleHandle")
+        self.fails("reports the missing service", ("connect", 5000), "Unavailable", (0, 1000))
+        self.check("the service came back", restart.wait(60) == 0)
+        self.check("the adapter came back", self.bluez.wait(lambda: self.bluez.objects().get(self.adapter, {}).get(ADAPTER, {}).get("Powered"), 15))
+        self.expect("an old program scans again", ("scan", SERVICE, 8, "-"), "scanning")
+        self.board.send("advertise")
+        self.check("and sees the board", len(self.sightings(1, 15000)) == 1)
+        self.probe("stop_scan")
+        self.expect("and connects", ("connect", 60000), "attached")
+        self.expect("and reads", ("read", TWIN, 5000), b"A".hex())
+        self.fails("the old id is still stale", ("read_old",), "StaleHandle")
+        self.expect("and subscribes", ("subscribe", NOTIFY, 8, 5000), "subscribed")
+        self.board.send("notify", characteristic="notify", count=5)
+        self.expect("and receives", ("count", NOTIFY, 5, 3000), "received=5 lost=0 first=0")
+        scanner.close()
+        for path in self.others - self.other_connections():
+            try:
+                self.bluez.call(path, DEVICE, "Connect", timeout=60)
+            except Exception as error:
+                print(f"note a device did not reconnect: {str(error)[:100]}")
+
     def clean_up(self):
         # Removing a device also disconnects it. One step that fails must not prevent the next.
         for name, step in (("probe", self.probe.close), ("BlueZ", self.remove), ("board", lambda: self.board.send("advertise", on=False))):

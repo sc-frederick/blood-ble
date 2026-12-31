@@ -299,7 +299,9 @@ def on_link(sender, interface, method, call):
     how = scenario.get("link", {})
     log.write(f"via={interface}\n")
     if method == "Connect":
-        if how.get("error"):
+        if how.get("service_stops"):
+            os._exit(0)
+        elif how.get("error"):
             call.return_dbus_error(how["error"], "scripted failure")
         elif how.get("already"):
             # Another program connects first.
