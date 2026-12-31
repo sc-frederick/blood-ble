@@ -1,6 +1,6 @@
 # Install
 
-Use blood-ble in your own Blood project. These steps were run in a new project, from a local clone of the repository, on Ubuntu 24.04 x86-64 with Blood 0.0.28 and Clang 18.
+Use blood-ble in your own Blood project. These steps were run in a new project with Blood 0.0.28 on x86-64: on Ubuntu 24.04 with Clang 18, from a local clone, and on Arch Linux from GitHub, with a development build.
 
 ## Requirements
 

@@ -36,11 +36,10 @@
 - Cancelling a read or write stops the wait. BlueZ or the peripheral may still finish the operation.
 - BlueZ reports a read and a notification the same way, so a read by any program may add a value to a subscription.
 - Two parts of a program cannot subscribe to the same characteristic separately. The second attempt fails with `Busy`.
-- The CI workflow has not run yet, because the repository has not been published.
 
 ## Next
 
-1. **Arm64.** Run on real hardware, such as a Raspberry Pi 5 with the test board on USB. It has been tested only in emulation.
+1. **Arm64.** Test with Bluetooth hardware, such as a Raspberry Pi 5 with the test board on USB. CI already runs the unit tests and the fake BlueZ on an arm64 machine.
 2. **More systems.** Try real devices with a BlueZ other than 5.88, and with experimental features off. The [tests with a virtual radio](../tests/bluez/README.md) already cover versions 5.64 to 5.88.
 
 The simulator, the fake BlueZ and the examples grow with each step.

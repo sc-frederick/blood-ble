@@ -118,7 +118,7 @@ Blood requires `.Net` to wait on the D-Bus socket. The library makes no network 
 
 ## Try the examples
 
-You need Linux on x86-64 or arm64, BlueZ, libsystemd, Clang 16 or newer and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Arm64 has been tested only in emulation, without Bluetooth hardware. The first example uses a simulated peripheral:
+You need Linux on x86-64 or arm64, BlueZ, libsystemd, Clang 16 or newer and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). On arm64, only the tests without Bluetooth hardware have been run. The first example uses a simulated peripheral:
 
 ```sh
 git clone https://github.com/sc-frederick/blood-ble
