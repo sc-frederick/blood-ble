@@ -1,0 +1,14 @@
+# Local tools and build output
+.blood/
+.toolchain/
+target/
+out/
+
+# Hardware test data
+/private/
+/captures/
+*.pcap
+*.pcapng
+*.btsnoop
+*.sqlite
+*.sqlite3
