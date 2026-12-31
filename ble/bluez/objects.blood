@@ -1,0 +1,221 @@
+/// Turns BlueZ's object tree into `ble` values. Pure code, tested with fixtures.
+///
+/// Reference: https://bluez.readthedocs.io/en/latest/ (adapter, device and GATT APIs).
+namespace ble.bluez
+
+priv const ADAPTER: str = "org.bluez.Adapter1"
+priv const DEVICE: str = "org.bluez.Device1"
+priv const BEARER_LE: str = "org.bluez.Bearer.LE1"
+priv const BEARER_CLASSIC: str = "org.bluez.Bearer.BREDR1"
+priv const GATT_SERVICE: str = "org.bluez.GattService1"
+priv const GATT_CHARACTERISTIC: str = "org.bluez.GattCharacteristic1"
+
+/// A property value, already copied out of its message. Only the types BlueZ uses for the properties this package reads are decoded.
+@derive(Eq, Show)
+priv enum Value {
+    Flag(bool)
+    /// Any unsigned integer type.
+    Number(u64)
+    /// A string, object path or signature.
+    Text(str)
+    /// An array of strings or object paths.
+    Texts(Vec<str>)
+    /// A type this package skips, with its D-Bus signature.
+    Skipped(str)
+}
+
+@derive(Eq, Show)
+priv struct Property { name: str, value: Value }
+
+@derive(Eq, Show)
+priv struct Interface { name: str, properties: Vec<Property> }
+
+/// One entry of `org.freedesktop.DBus.ObjectManager.GetManagedObjects`.
+@derive(Eq, Show)
+priv struct Object { path: str, interfaces: Vec<Interface> }
+
+priv fn Object.interface(o: Object, name: str) -> Option<view Interface> {
+    for i in 0..o.interfaces.len() {
+        if o.interfaces[i].name == name { return o.interfaces.get_view(i) }
+    }
+    .None
+}
+
+priv fn Interface.get(i: Interface, name: str) -> Option<view Value> {
+    for at in 0..i.properties.len() {
+        if i.properties[at].name == name { return .Some(i.properties[at].value) }
+    }
+    .None
+}
+
+/// The text property `name`, or `.None` if it is absent. A property of another type is malformed.
+priv fn Interface.text(i: Interface, name: str) -> Option<str> fails { ble.Error } {
+    let .Some(value) = i.get(name) else { return .None }
+    match value {
+        .Text(text) => .Some(text.clone())
+        _ => fail wrong_type(i.name, name)
+    }
+}
+
+priv fn Interface.require_text(i: Interface, name: str) -> str fails { ble.Error } {
+    let .Some(text) = i.text(name)? else {
+        fail .Malformed { detail: "${i.name} has no $name" }
+    }
+    text
+}
+
+/// The boolean property `name`, or `fallback` if it is absent.
+priv fn Interface.flag(i: Interface, name: str, fallback: bool) -> bool fails { ble.Error } {
+    let .Some(value) = i.get(name) else { return fallback }
+    match value {
+        .Flag(on) => on
+        _ => fail wrong_type(i.name, name)
+    }
+}
+
+/// The text array property `name`, or an empty list if it is absent.
+priv fn Interface.texts(i: Interface, name: str) -> Vec<str> fails { ble.Error } {
+    let .Some(value) = i.get(name) else { return [] }
+    match value {
+        .Texts(items) => items.clone()
+        _ => fail wrong_type(i.name, name)
+    }
+}
+
+priv fn wrong_type(interface: str, property: str) -> ble.Error {
+    .Malformed { detail: "$interface.$property has an unexpected D-Bus type" }
+}
+
+priv fn parse_uuid(text: str) -> std.Uuid fails { ble.Error } {
+    std.Uuid.parse(text) catch { std.Malformed { .. } => fail .Malformed { detail: "invalid UUID '$text'" } }
+}
+
+priv fn parse_adapters(objects: [Object]) -> Vec<ble.Adapter> fails { ble.Error } {
+    let out: Vec<ble.Adapter> = []
+    for o in objects {
+        if o.interface(ADAPTER) is .Some(i) {
+            out.push(ble.Adapter {
+                id: ble.AdapterId.from_raw(o.path)
+                address: i.require_text("Address")?
+                name: i.text("Alias")? ?? ""
+                powered: i.flag("Powered", false)?
+            })
+        }
+    }
+    out
+}
+
+/// The device's Low Energy state.
+///
+/// `Device1.Connected` covers both transports. BlueZ exposes the per-transport interfaces only when
+/// they are enabled, so without them the transport of a live connection is unknown.
+priv fn parse_link(o: Object, device: Interface) -> ble.Link fails { ble.Error } {
+    if o.interface(BEARER_LE) is .Some(le) {
+        return if le.flag("Connected", false)? { .LowEnergy } else { .Disconnected }
+    }
+    if o.interface(BEARER_CLASSIC).is_some() || !device.flag("Connected", false)? { return .Disconnected }
+    // Random addresses exist only in Low Energy.
+    if device.text("AddressType")? == Option.Some("random") { .LowEnergy } else { .Unspecified }
+}
+
+/// Lists devices that may support Low Energy. A device BlueZ reports as Classic-only is left out.
+priv fn parse_devices(objects: [Object]) -> Vec<ble.Device> fails { ble.Error } {
+    let out: Vec<ble.Device> = []
+    for o in objects {
+        let .Some(i) = o.interface(DEVICE) else { continue }
+        if o.interface(BEARER_CLASSIC).is_some() && o.interface(BEARER_LE).is_none() { continue }
+        let services: Vec<std.Uuid> = []
+        for text in i.texts("UUIDs")? { services.push(parse_uuid(text)?) }
+        out.push(ble.Device {
+            id: ble.DeviceId.from_raw(o.path)
+            adapter: ble.AdapterId.from_raw(i.require_text("Adapter")?)
+            address: i.require_text("Address")?
+            name: i.text("Alias")?
+            paired: i.flag("Paired", false)?
+            link: parse_link(o, i)?
+            services: move services
+        })
+    }
+    out
+}
+
+/// Whether a device can be used now.
+@derive(Copy, Eq, Show)
+priv enum Readiness { Missing, Disconnected, Discovering, Ready }
+
+priv fn readiness(objects: [Object], device: str) -> Readiness fails { ble.Error } {
+    for o in objects {
+        if o.path != device { continue }
+        let .Some(i) = o.interface(DEVICE) else { return .Missing }
+        if !parse_link(o, i)?.is_attachable() { return .Disconnected }
+        return if i.flag("ServicesResolved", false)? { .Ready } else { .Discovering }
+    }
+    .Missing
+}
+
+priv fn parse_properties(flags: Vec<str>) -> ble.Properties {
+    ble.Properties {
+        read: flags.contains("read")
+        write: flags.contains("write")
+        write_without_response: flags.contains("write-without-response")
+        notify: flags.contains("notify")
+        indicate: flags.contains("indicate")
+    }
+}
+
+/// A device's services, and the object path behind each characteristic index.
+priv struct Gatt { services: Vec<ble.Service>, paths: Vec<str> }
+
+/// Reads the GATT tree of `device`, in object path order.
+priv fn parse_gatt(objects: [Object], device: str, session: ble.SessionId) -> Gatt fails { ble.Error } {
+    let services: Vec<ble.Service> = []
+    let paths: Vec<str> = []
+    let service_paths = child_paths(objects, GATT_SERVICE, "Device", device)?
+    for service_at in service_paths {
+        let .Some(s) = objects[service_at].interface(GATT_SERVICE) else { continue }
+        let characteristics: Vec<ble.Characteristic> = []
+        for at in child_paths(objects, GATT_CHARACTERISTIC, "Service", objects[service_at].path)? {
+            let .Some(c) = objects[at].interface(GATT_CHARACTERISTIC) else { continue }
+            characteristics.push(ble.Characteristic {
+                id: ble.CharacteristicId.new(session, paths.len())
+                uuid: parse_uuid(c.require_text("UUID")?)?
+                properties: parse_properties(c.texts("Flags")?)
+            })
+            paths.push(objects[at].path.clone())
+        }
+        services.push(ble.Service {
+            uuid: parse_uuid(s.require_text("UUID")?)?
+            primary: s.flag("Primary", true)?
+            characteristics: move characteristics
+        })
+    }
+    Gatt { services: move services, paths: move paths }
+}
+
+/// Positions of the objects with `interface` whose `parent` property is `path`, sorted by path.
+priv fn child_paths(objects: [Object], interface: str, parent: str, path: str) -> Vec<u64> fails { ble.Error } {
+    let found: Vec<u64> = []
+    for at in 0..objects.len() {
+        if objects[at].interface(interface) is .Some(i) {
+            if i.require_text(parent)? == path { found.push(at) }
+        }
+    }
+    found.sort_by { (a: u64, b: u64) -> Ordering => objects[a].path.cmp(objects[b].path) }
+    found
+}
+
+/// Maps a D-Bus error reply to a `ble.Error`.
+priv fn map_error(name: str, detail: str) -> ble.Error {
+    match name {
+        "org.bluez.Error.NotConnected" => .NotConnected
+        "org.bluez.Error.InProgress" => .Busy
+        "org.bluez.Error.NotSupported" => .Unsupported { detail: detail.clone() }
+        "org.bluez.Error.NotPermitted" | "org.bluez.Error.NotAuthorized" => .NotPermitted { detail: detail.clone() }
+        "org.freedesktop.DBus.Error.AccessDenied" => .AccessDenied { detail: detail.clone() }
+        "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" => .Unavailable { detail: detail.clone() }
+        // BlueZ removes attribute objects when a device goes away, so its methods stop existing.
+        "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownMethod" => .StaleHandle
+        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout" => .TimedOut
+        _ => .Backend { code: name.clone(), detail: detail.clone() }
+    }
+}

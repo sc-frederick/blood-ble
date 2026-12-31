@@ -1,0 +1,117 @@
+namespace ble.bluez
+
+priv const DEV: str = "/org/bluez/hci0/dev_C0_00_00_00_00_01"
+
+priv fn text(name: str, value: str) -> Property { Property { name: name.clone(), value: .Text(value.clone()) } }
+priv fn flag(name: str, on: bool) -> Property { Property { name: name.clone(), value: .Flag(on) } }
+
+priv fn object(path: str, interface: str, move properties: Vec<Property>) -> Object {
+    Object { path: path.clone(), interfaces: [Interface { name: interface.clone(), properties: move properties }] }
+}
+
+priv fn device(connected: bool, address_type: str) -> Object {
+    object(DEV, DEVICE, [
+        text("Adapter", "/org/bluez/hci0"),
+        text("Address", "C0:00:00:00:00:01"),
+        text("AddressType", address_type),
+        flag("Connected", connected),
+        flag("ServicesResolved", true),
+    ])
+}
+
+priv fn bearer(interface: str, connected: bool) -> Interface {
+    Interface { name: interface.clone(), properties: [flag("Connected", connected)] }
+}
+
+priv fn service(path: str, uuid: str) -> Object {
+    object(path, GATT_SERVICE, [text("Device", DEV), text("UUID", uuid), flag("Primary", true)])
+}
+
+priv fn characteristic(path: str, parent: str, uuid: str) -> Object {
+    object(path, GATT_CHARACTERISTIC, [
+        text("Service", parent),
+        text("UUID", uuid),
+        Property { name: "Flags", value: .Texts(["read", "notify", "future-flag"]) },
+    ])
+}
+
+priv fn link_of(o: Object) -> ble.Link fails { ble.Error } {
+    parse_devices([o.clone()])?[0].link
+}
+
+test "an adapter keeps its path, alias and power state" {
+    let adapters = parse_adapters([object("/org/bluez/hci0", ADAPTER, [text("Address", "02:00:00:00:00:01"), text("Alias", "desk"), flag("Powered", true)])])?
+    assert adapters.len() == 1
+    assert adapters[0].id.raw() == "/org/bluez/hci0"
+    assert adapters[0].name == "desk"
+    assert adapters[0].powered
+}
+
+test "Device1 alone reports a random address as Low Energy and a public one as unknown" {
+    assert link_of(device(true, "random"))? == .LowEnergy
+    assert link_of(device(true, "public"))? == .Unspecified
+    assert link_of(device(false, "random"))? == .Disconnected
+}
+
+test "the Low Energy bearer overrides Device1.Connected" {
+    let dual = device(true, "public")
+    dual.interfaces.push(bearer(BEARER_CLASSIC, true))
+    dual.interfaces.push(bearer(BEARER_LE, false))
+    assert link_of(dual)? == .Disconnected
+    assert readiness([dual], DEV)? == .Disconnected
+}
+
+test "a Classic-only device is not listed" {
+    let classic = device(true, "public")
+    classic.interfaces.push(bearer(BEARER_CLASSIC, true))
+    assert parse_devices([classic])?.is_empty()
+}
+
+test "readiness waits for service discovery" {
+    let resolving = device(true, "random")
+    resolving.interfaces[0].properties[4] = flag("ServicesResolved", false)
+    assert readiness([resolving], DEV)? == .Discovering
+    assert readiness([device(true, "random")], DEV)? == .Ready
+    assert readiness([device(true, "random")], "/org/bluez/hci0/dev_other")? == .Missing
+}
+
+test "GATT parsing keeps duplicate UUIDs apart and ignores other devices" {
+    let battery = "0000180f-0000-1000-8000-00805f9b34fb"
+    let level = "00002a19-0000-1000-8000-00805f9b34fb"
+    let s1 = "$DEV/service0001"
+    let s2 = "$DEV/service0010"
+    let foreign = service("/org/bluez/hci0/dev_other/service0001", battery)
+    foreign.interfaces[0].properties[0] = text("Device", "/org/bluez/hci0/dev_other")
+    // Unsorted on purpose: D-Bus dictionaries have no order.
+    let gatt = parse_gatt([
+        characteristic("$s2/char0011", s2, level),
+        foreign,
+        service(s2, battery),
+        characteristic("$s1/char0002", s1, level),
+        service(s1, battery),
+    ], DEV, ble.SessionId.from_raw(7))?
+    assert gatt.services.len() == 2
+    assert gatt.paths == ["$s1/char0002", "$s2/char0011"]
+    let found = ble.find_characteristics(gatt.services, ble.uuid16(0x180f), ble.uuid16(0x2a19))
+    assert found.len() == 2
+    assert found[0].id != found[1].id
+    assert found[0].properties == ble.Properties { read: true, notify: true }
+}
+
+test "a property of the wrong type is malformed" {
+    let bad = device(true, "random")
+    bad.interfaces[0].properties[1] = flag("Address", true)
+    let result = try parse_devices([bad])
+    assert result.err() is .Some(.Malformed { .. })
+}
+
+test "an invalid UUID is malformed" {
+    let result = try parse_gatt([service("$DEV/service0001", "180f")], DEV, ble.SessionId.from_raw(1))
+    assert result is .Err(.Malformed { .. })
+}
+
+test "D-Bus errors map to stable failures" {
+    assert map_error("org.bluez.Error.NotConnected", "x") == .NotConnected
+    assert map_error("org.freedesktop.DBus.Error.UnknownObject", "x") == .StaleHandle
+    assert map_error("org.bluez.Error.Failed", "why") == .Backend { code: "org.bluez.Error.Failed", detail: "why" }
+}

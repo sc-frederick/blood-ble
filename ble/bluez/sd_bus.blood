@@ -1,0 +1,296 @@
+/// The only file in this repository that calls C.
+///
+/// Trust boundary:
+/// - The rest of the package uses four functions: [[open_bus]], [[close_bus]], [[fetch_objects]] and
+///   [[read_characteristic]]. A `sd_bus_message *` never leaves this file.
+/// - Text and bytes borrowed from a message are copied before the message is released.
+/// - No C callbacks are registered. [[Bus.call]] pulls messages with `sd_bus_process` and matches
+///   replies by cookie, so foreign code never calls into Blood.
+/// - Basic values are read into a zeroed `u64`. That is correct on little-endian targets, which are
+///   the only ones Blood supports.
+///
+/// Reference: https://www.freedesktop.org/software/systemd/man/latest/sd-bus.html
+namespace ble.bluez
+
+@repr(transparent) @derive(Copy)
+priv struct RawBus { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct RawMessage { priv raw: u64 }
+
+/// `shareable`: sd-bus objects may move between threads but must be used by one at a time. The
+/// `Live` layer holds a mutex around every use of its bus and messages.
+pub shareable extern service Sys {
+    priv fn open_system(mut out: Option<RawBus>) -> i32 = "sd_bus_open_system"
+    priv fn close(bus: RawBus) -> u64 = "sd_bus_flush_close_unref"
+    priv fn send(bus: RawBus, m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_send"
+    priv fn process(bus: RawBus, mut out: Option<RawMessage>) -> i32 = "sd_bus_process"
+    priv fn wait(bus: RawBus, timeout_usec: u64) -> i32 = "sd_bus_wait"
+
+    priv fn new_call(bus: RawBus, mut out: Option<RawMessage>, destination: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_new_method_call"
+    priv fn set_auto_start(m: RawMessage, on: i32) -> i32 = "sd_bus_message_set_auto_start"
+    priv fn unref(m: RawMessage) -> u64 = "sd_bus_message_unref"
+    priv fn open_container(m: RawMessage, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_open_container"
+    priv fn close_container(m: RawMessage) -> i32 = "sd_bus_message_close_container"
+
+    priv fn reply_cookie(m: RawMessage, mut cookie: u64) -> i32 = "sd_bus_message_get_reply_cookie"
+    priv fn error(m: RawMessage) -> u64 = "sd_bus_message_get_error"
+    priv fn peek(m: RawMessage, mut kind: u8, mut contents: u64) -> i32 = "sd_bus_message_peek_type"
+    priv fn enter(m: RawMessage, kind: u8, contents: std.ffi.CStr) -> i32 = "sd_bus_message_enter_container"
+    priv fn exit(m: RawMessage) -> i32 = "sd_bus_message_exit_container"
+    priv fn read_basic(m: RawMessage, kind: u8, mut out: u64) -> i32 = "sd_bus_message_read_basic"
+    priv fn read_array(m: RawMessage, kind: u8, mut data: u64, mut size: u64) -> i32 = "sd_bus_message_read_array"
+    priv fn skip(m: RawMessage, types: std.ffi.CStr) -> i32 = "sd_bus_message_skip"
+
+    priv fn strnlen(text: u64, max: u64) -> u64 = "strnlen"
+    priv fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+}
+
+/// The D-Bus specification's limit on one message, 128 MiB. No borrowed value can be longer.
+priv const MAX_MESSAGE: u64 = 134_217_728
+
+/// Converts a negative errno result from sd-bus into a failure.
+priv fn check(result: i32, doing: str) -> i32 fails { ble.Error } {
+    if result >= 0 { return result }
+    let code = -result
+    let detail = "$doing failed with errno $code"
+    match code {
+        1 | 13 => fail .AccessDenied { detail } // EPERM, EACCES
+        // ENOENT, EPIPE, ECONNRESET, ENOTCONN, ESHUTDOWN, ECONNREFUSED
+        2 | 32 | 104 | 107 | 108 | 111 => fail .Unavailable { detail }
+        6 | 74 => fail .Malformed { detail } // ENXIO, EBADMSG
+        _ => fail .Backend { code: "errno.$code", detail }
+    }
+}
+
+/// Copies `n` bytes that a live message owns.
+priv fn copy_bytes(from: u64, n: u64) -> Vec<u8> needs { Sys } fails { ble.Error } {
+    if n == 0 { return [] }
+    if from == 0 || n > MAX_MESSAGE { fail .Malformed { detail: "invalid data pointer from sd-bus" } }
+    let out = Vec.filled<u8>(n, 0)
+    let _ = Sys.copy(mut out, from, n)
+    out
+}
+
+/// Copies a NUL-terminated string that a live message owns.
+priv fn copy_text(from: u64) -> str needs { Sys } fails { ble.Error } {
+    if from == 0 { return "" }
+    let bytes = copy_bytes(from, Sys.strnlen(from, MAX_MESSAGE))?
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Malformed { detail: "D-Bus text is not UTF-8" } }
+}
+
+/// A private connection to the system bus.
+@derive(Copy)
+priv struct Bus { priv raw: RawBus }
+
+priv fn open_bus() -> Bus needs { Sys } fails { ble.Error } {
+    let out: Option<RawBus> = .None
+    check(Sys.open_system(mut out), "connecting to the system bus")?
+    let .Some(raw) = out else { fail .Unavailable { detail: "sd-bus returned no connection" } }
+    Bus { raw }
+}
+
+/// Disconnects from the bus. The caller must not use any copy of `bus` afterwards.
+priv fn close_bus(bus: Bus) needs { Sys } {
+    let _ = Sys.close(bus.raw)
+}
+
+/// Owns one reference to a message.
+priv linear struct Message { priv raw: RawMessage }
+
+priv fn Message.release(move m: Message) needs { Sys } {
+    let Message { raw } = move m
+    let _ = Sys.unref(raw)
+}
+
+/// Builds a call to BlueZ that never starts the Bluetooth daemon as a side effect.
+priv fn Bus.new_call(bus: Bus, path: str, interface: str, member: str) -> Message needs { Sys } fails { ble.Error } {
+    provide { std.mem.Arena } {
+        let out: Option<RawMessage> = .None
+        let result = Sys.new_call(bus.raw, mut out, c"org.bluez", c_text(path)?, c_text(interface)?, c_text(member)?)
+        check(result, "creating the $member call")?
+        let .Some(raw) = out else { fail .Backend { code: "sd-bus", detail: "no message was created" } }
+        let _ = Sys.set_auto_start(raw, 0)
+        Message { raw }
+    }
+}
+
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { ble.Error } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail .Malformed { detail: "text contains a NUL byte" } }
+}
+
+/// Appends an empty `a{sv}` options argument.
+priv fn Message.append_no_options(m: Message) needs { Sys } fails { ble.Error } {
+    check(Sys.open_container(m.raw, 'a', c"{sv}"), "adding call options")?
+    let _ = check(Sys.close_container(m.raw), "adding call options")?
+}
+
+/// Sends `call` and waits until `deadline_ns` on the monotonic clock for its reply.
+///
+/// Unrelated messages are dropped, including late replies to calls that timed out.
+priv fn Bus.call(bus: Bus, move call: Message, deadline_ns: u64) -> Message needs { Sys, std.sys.Clock } fails { ble.Error } {
+    defer Message.release(move call)
+    let cookie: u64 = 0
+    check(Sys.send(bus.raw, call.raw, mut cookie), "sending a D-Bus call")?
+    while true {
+        let incoming: Option<RawMessage> = .None
+        let progress = check(Sys.process(bus.raw, mut incoming), "reading from the system bus")?
+        if incoming is .Some(raw) {
+            let answers: u64 = 0
+            if Sys.reply_cookie(raw, mut answers) >= 0 && answers == cookie {
+                return take_reply(Message { raw })?
+            }
+            let _ = Sys.unref(raw)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .TimedOut }
+        if progress == 0 {
+            let waited = Sys.wait(bus.raw, (deadline_ns - now) / 1000 + 1)
+            if waited != -4 { check(waited, "waiting for the system bus")? } // EINTR: try again
+        }
+    }
+    fail .TimedOut
+}
+
+/// Passes a successful reply through and turns an error reply into a failure.
+priv fn take_reply(move m: Message) -> Message needs { Sys } fails { ble.Error } {
+    let failure = m.failure() catch { e => .Some(e) }
+    if failure is .Some(error) {
+        let owned = error.clone()
+        Message.release(move m)
+        fail owned
+    }
+    m
+}
+
+priv fn Message.failure(m: Message) -> Option<ble.Error> needs { Sys } fails { ble.Error } {
+    let error = Sys.error(m.raw)
+    if error == 0 { return .None }
+    // `sd_bus_error` starts with two pointers: `const char *name, *message`.
+    let fields = copy_bytes(error, 16)?
+    let name = copy_text(std.bytes.load_u64_le(fields, 0))?
+    if name.is_empty() { return .None }
+    .Some(map_error(name, copy_text(std.bytes.load_u64_le(fields, 8))?))
+}
+
+/// Enters a container, or returns false at the end of the enclosing array.
+priv fn Message.enter(m: Message, kind: u8, contents: std.ffi.CStr) -> bool needs { Sys } fails { ble.Error } {
+    check(Sys.enter(m.raw, kind, contents), "decoding a D-Bus reply")? > 0
+}
+
+priv fn Message.exit(m: Message) needs { Sys } fails { ble.Error } {
+    let _ = check(Sys.exit(m.raw), "decoding a D-Bus reply")?
+}
+
+/// Reads one basic value as a raw word, or `.None` at the end of the enclosing array.
+priv fn Message.word(m: Message, kind: u8) -> Option<u64> needs { Sys } fails { ble.Error } {
+    let out: u64 = 0
+    if check(Sys.read_basic(m.raw, kind, mut out), "decoding a D-Bus reply")? == 0 { return .None }
+    .Some(out)
+}
+
+priv fn Message.text(m: Message, kind: u8) -> str needs { Sys } fails { ble.Error } {
+    let .Some(at) = m.word(kind)? else { fail .Malformed { detail: "D-Bus reply ended early" } }
+    copy_text(at)?
+}
+
+/// Reads the `ay` body of a `ReadValue` reply.
+priv fn Message.read_bytes(m: Message) -> Vec<u8> needs { Sys } fails { ble.Error } {
+    let data: u64 = 0
+    let size: u64 = 0
+    let found = check(Sys.read_array(m.raw, 'y', mut data, mut size), "decoding a characteristic value")?
+    if found == 0 { fail .Malformed { detail: "ReadValue reply has no value" } }
+    copy_bytes(data, size)?
+}
+
+/// Reads the `a{oa{sa{sv}}}` body of a `GetManagedObjects` reply.
+priv fn Message.read_objects(m: Message) -> Vec<Object> needs { Sys } fails { ble.Error } {
+    let objects: Vec<Object> = []
+    if !m.enter('a', c"{oa{sa{sv}}}")? { fail .Malformed { detail: "GetManagedObjects reply is empty" } }
+    while m.enter('e', c"oa{sa{sv}}")? {
+        let path = m.text('o')?
+        let interfaces: Vec<Interface> = []
+        let _ = m.enter('a', c"{sa{sv}}")?
+        while m.enter('e', c"sa{sv}")? {
+            let name = m.text('s')?
+            interfaces.push(Interface { name: move name, properties: m.read_properties()? })
+            m.exit()?
+        }
+        m.exit()?
+        m.exit()?
+        objects.push(Object { path: move path, interfaces: move interfaces })
+    }
+    m.exit()?
+    objects
+}
+
+/// Reads one `a{sv}`.
+priv fn Message.read_properties(m: Message) -> Vec<Property> needs { Sys } fails { ble.Error } {
+    let properties: Vec<Property> = []
+    let _ = m.enter('a', c"{sv}")?
+    while m.enter('e', c"sv")? {
+        let name = m.text('s')?
+        properties.push(Property { name: move name, value: m.read_variant()? })
+        m.exit()?
+    }
+    m.exit()?
+    properties
+}
+
+priv fn Message.read_variant(m: Message) -> Value needs { Sys } fails { ble.Error } {
+    let kind: u8 = 0
+    let contents: u64 = 0
+    check(Sys.peek(m.raw, mut kind, mut contents), "decoding a D-Bus property")?
+    if kind != 'v' { fail .Malformed { detail: "D-Bus property is not a variant" } }
+    let signature = copy_text(contents)?
+    match signature {
+        "b" | "y" | "q" | "u" | "t" | "s" | "o" | "g" | "as" | "ao" => {
+            provide { std.mem.Arena } { let _ = m.enter('v', c_text(signature)?)? }
+            let value = m.read_value(signature)?
+            m.exit()?
+            value
+        }
+        _ => {
+            check(Sys.skip(m.raw, c"v"), "skipping a D-Bus property")?
+            .Skipped(signature)
+        }
+    }
+}
+
+priv fn Message.read_value(m: Message, signature: str) -> Value needs { Sys } fails { ble.Error } {
+    let kind = signature.byte(0)
+    if kind == 'a' {
+        let items: Vec<str> = []
+        let element = signature.byte(1)
+        let _ = m.enter('a', if element == 'o' { c"o" } else { c"s" })?
+        while m.word(element)? is .Some(at) { items.push(copy_text(at)?) }
+        m.exit()?
+        return .Texts(items)
+    }
+    if kind == 's' || kind == 'o' || kind == 'g' { return .Text(m.text(kind)?) }
+    let .Some(word) = m.word(kind)? else { fail .Malformed { detail: "D-Bus property has no value" } }
+    if kind == 'b' { .Flag(word != 0) } else { .Number(word) }
+}
+
+/// Fetches every object BlueZ exposes.
+priv fn fetch_objects(bus: Bus, deadline_ns: u64) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let call = bus.new_call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?
+    let reply = bus.call(move call, deadline_ns)?
+    defer Message.release(move reply)
+    reply.read_objects()?
+}
+
+/// Reads a characteristic from the peripheral. `path` must come from [[fetch_objects]].
+priv fn read_characteristic(bus: Bus, path: str, deadline_ns: u64) -> Vec<u8> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let call = bus.new_read(path)?
+    let reply = bus.call(move call, deadline_ns)?
+    defer Message.release(move reply)
+    reply.read_bytes()?
+}
+
+priv fn Bus.new_read(bus: Bus, path: str) -> Message needs { Sys } fails { ble.Error } {
+    let call = bus.new_call(path, GATT_CHARACTERISTIC, "ReadValue")?
+    errdefer Message.release(move call)
+    call.append_no_options()?
+    call
+}

@@ -1,0 +1,35 @@
+/// Linux backend for `ble` over BlueZ and the system D-Bus (`namespace ble.bluez`).
+///
+/// Links the system's libsystemd (LGPL-2.1-or-later) dynamically. All foreign calls are private to
+/// `sd_bus.blood`. Dependents need `allow_ffi: true`.
+Package {
+    name: "ble.bluez"
+    src: "."
+    caps: [.Clock]
+    deps: [Dep { name: "ble", caps: [] }]
+    ffi: Ffi {
+        symbols: [
+            "sd_bus_open_system",
+            "sd_bus_flush_close_unref",
+            "sd_bus_send",
+            "sd_bus_process",
+            "sd_bus_wait",
+            "sd_bus_message_new_method_call",
+            "sd_bus_message_set_auto_start",
+            "sd_bus_message_unref",
+            "sd_bus_message_open_container",
+            "sd_bus_message_close_container",
+            "sd_bus_message_get_reply_cookie",
+            "sd_bus_message_get_error",
+            "sd_bus_message_peek_type",
+            "sd_bus_message_enter_container",
+            "sd_bus_message_exit_container",
+            "sd_bus_message_read_basic",
+            "sd_bus_message_read_array",
+            "sd_bus_message_skip",
+            "strnlen",
+            "memcpy",
+        ]
+        linux: Link { libs: ["systemd"] }
+    }
+}

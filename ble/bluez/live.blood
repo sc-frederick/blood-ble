@@ -1,0 +1,101 @@
+/// The `ble.Central` layer backed by BlueZ.
+namespace ble.bluez
+
+/// How long calls that BlueZ answers from memory may take.
+priv const LOCAL_CALL_NS: u64 = 5_000_000_000
+
+/// How often to check whether BlueZ has finished discovering a device's services.
+priv const DISCOVERY_POLL_NS: u64 = 100_000_000
+
+priv struct LiveSession { id: ble.SessionId, gatt: Gatt }
+
+priv struct State {
+    bus: Bus
+    sessions: Vec<LiveSession> = []
+    last_session: u64 = 0
+}
+
+priv fn state_new(bus: Bus) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { bus })
+}
+
+priv fn deadline_after(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    let ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0 }
+    std.sys.Clock.now().saturating_add(ns)
+}
+
+priv fn local_objects(bus: Bus) -> Vec<Object> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    fetch_objects(bus, std.sys.Clock.now().saturating_add(LOCAL_CALL_NS))?
+}
+
+priv fn State.attach(mut st: State, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let deadline = deadline_after(timeout)
+    while true {
+        let objects = fetch_objects(st.bus, deadline)?
+        match readiness(objects, device.raw())? {
+            .Missing => fail .DeviceNotFound
+            .Disconnected => fail .NotConnected
+            .Ready => {
+                let id = ble.SessionId.from_raw(st.last_session + 1)
+                let gatt = parse_gatt(objects, device.raw(), id)?
+                st.last_session += 1
+                st.sessions.push(LiveSession { id, gatt: move gatt })
+                return id
+            }
+            .Discovering => {
+                let now = std.sys.Clock.now()
+                if now >= deadline { fail .TimedOut }
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(DISCOVERY_POLL_NS, deadline - now)))
+            }
+        }
+    }
+    fail .TimedOut
+}
+
+priv fn State.session(st: State, id: ble.SessionId) -> u64 fails { ble.Error } {
+    for at in 0..st.sessions.len() {
+        if st.sessions[at].id == id { return at }
+    }
+    fail .StaleHandle
+}
+
+priv fn State.read(st: State, id: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let at = st.session(id.session())?
+    let .Some(path) = st.sessions[at].gatt.paths.get_view(id.index()) else { fail .StaleHandle }
+    read_characteristic(st.bus, path, deadline_after(timeout))?
+}
+
+/// Connects to BlueZ over the system bus.
+///
+/// Fails with `Error.Unavailable` if there is no system bus. A missing or stopped Bluetooth daemon
+/// is reported by the first operation, and is never started.
+///
+/// Operations hold one lock, so concurrent callers take turns. Ending the scope closes only this
+/// layer's bus connection. Devices stay connected.
+pub layer Client: ble.Central needs { Sys, std.sys.Clock } fails { ble.Error } {
+    let bus: Bus = open_bus()?
+    defer close_bus(bus)
+    let state: std.sync.Shared<std.sync.Mutex<State>> = state_new(bus)
+
+    fn adapters() -> Vec<ble.Adapter> fails { ble.Error } {
+        std.sync.Shared.with_mutex(state) { mut st => parse_adapters(local_objects(st.bus)?)? }
+    }
+    fn devices() -> Vec<ble.Device> fails { ble.Error } {
+        std.sync.Shared.with_mutex(state) { mut st => parse_devices(local_objects(st.bus)?)? }
+    }
+    fn attach(device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId fails { ble.Error } {
+        std.sync.Shared.with_mutex(state) { mut st => st.attach(device, timeout)? }
+    }
+    fn services(session: ble.SessionId) -> Vec<ble.Service> fails { ble.Error } {
+        std.sync.Shared.with_mutex(state) { mut st => st.sessions[st.session(session)?].gatt.services.clone() }
+    }
+    fn read(characteristic: ble.CharacteristicId, timeout: std.time.Duration) -> Vec<u8> fails { ble.Error } {
+        std.sync.Shared.with_mutex(state) { mut st => st.read(characteristic, timeout)? }
+    }
+    fn detach(session: ble.SessionId) {
+        std.sync.Shared.with_mutex(state) { mut st => st.sessions.retain { s => s.id != session } }
+    }
+}
+
+/// [[Client]] with the foreign functions it needs. Most programs provide this.
+pub layer Live = { Sys, Client }
