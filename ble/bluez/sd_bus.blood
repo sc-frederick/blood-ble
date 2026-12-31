@@ -157,7 +157,7 @@ priv enum Request {
     /// A method without arguments. Answered with `Answer.Done`.
     Invoke { path: str, interface: str, method: str }
     /// The kinds of devices a scan on `adapter` needs to hear about. Answered with `Answer.Done`.
-    SetFilter { adapter: str, services: Vec<std.Uuid>, min_rssi: Option<i64> }
+    SetFilter { adapter: str, min_rssi: Option<i64> }
     /// Notifications or indications from a characteristic. Answered with `Answer.Done`.
     StartNotify { path: str }
     /// Delivery of signals that match `rule`. Answered with `Answer.Done`.
@@ -434,7 +434,7 @@ priv fn send_request(bus: Bus, request: Request) -> Awaited needs { Sys } fails 
         }
         .Read { path, interface } => Awaited { cookie: bus.send(bus.new_read_call(path, interface)?)?, expect: .Bytes }
         .Invoke { path, interface, method } => Awaited { cookie: bus.send(bus.new_call(BLUEZ, path, interface, method)?)?, expect: .Nothing }
-        .SetFilter { adapter, services, min_rssi } => Awaited { cookie: bus.send(bus.new_filter_call(adapter, services, min_rssi)?)?, expect: .Nothing }
+        .SetFilter { adapter, min_rssi } => Awaited { cookie: bus.send(bus.new_filter_call(adapter, min_rssi)?)?, expect: .Nothing }
         .StartNotify { path } => Awaited { cookie: bus.send(bus.new_call(BLUEZ, path, GATT_CHARACTERISTIC, "StartNotify")?)?, expect: .Nothing }
         .AddMatch { rule } => Awaited { cookie: bus.send(bus.new_match_call("AddMatch", rule)?)?, expect: .Nothing }
     }
@@ -442,9 +442,12 @@ priv fn send_request(bus: Bus, request: Request) -> Awaited needs { Sys } fails 
 
 /// Builds SetDiscoveryFilter(a{sv}).
 ///
+/// It leaves out the services on purpose. BlueZ compares that filter with the UUIDs a device lists
+/// and drops one that names the service only in its service data.
+///
 /// `DuplicateData` makes BlueZ announce every advertisement with data. Without it, a sensor that
 /// keeps broadcasting the same reading would be reported once.
-priv fn Bus.new_filter_call(bus: Bus, adapter: str, services: Vec<std.Uuid>, min_rssi: Option<i64>) -> Message needs { Sys } fails { ble.Error } {
+priv fn Bus.new_filter_call(bus: Bus, adapter: str, min_rssi: Option<i64>) -> Message needs { Sys } fails { ble.Error } {
     let call = bus.new_call(BLUEZ, adapter, ADAPTER, "SetDiscoveryFilter")?
     errdefer Message.release(move call)
     let doing = "adding the discovery filter"
@@ -456,17 +459,11 @@ priv fn Bus.new_filter_call(bus: Bus, adapter: str, services: Vec<std.Uuid>, min
     let on: i32 = 1
     check(Sys.append_int(call.raw, 'b', mut on), doing)?
     call.close_option()?
-    if !services.is_empty() {
-        call.open_option(c"UUIDs", c"as")?
-        check(Sys.open_container(call.raw, 'a', c"s"), doing)?
-        provide { std.mem.Arena } { for uuid in services { check(Sys.append_text(call.raw, 's', c_text("$uuid")?), doing)? } }
-        check(Sys.close_container(call.raw), doing)?
-        call.close_option()?
-    }
     if min_rssi is .Some(least) {
         call.open_option(c"RSSI", c"n")?
-        // BlueZ rejects values outside this range. The scan checks the exact one itself.
-        let floor = std.num.max(-127i64, std.num.min(least, 20)).to_i32()
+        // BlueZ reports stronger signals only, and rejects values outside -127 to 20. The scan checks
+        // the exact limit itself.
+        let floor = std.num.max(-127i64, std.num.min(least, 21) - 1).to_i32()
         check(Sys.append_int(call.raw, 'n', mut floor), doing)?
         call.close_option()?
     }

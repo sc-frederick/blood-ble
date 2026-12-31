@@ -94,6 +94,8 @@ priv fn observe(mut known: Vec<Object>, signal: Signal, adapter: str) -> Observe
             }
             // Other changes, such as a disconnect, say nothing about being in range.
             for name in names(changed) {
+                // A name often comes in a second packet. The first one may not have matched the filter.
+                if (name == "Name" || name == "UUIDs" || name == "TxPower") && has_signal_strength(known[at]) { return sighting(known[at]) }
                 if name == "RSSI" || name == "ManufacturerData" || name == "ServiceData" || name == "AdvertisingData" { return sighting(known[at]) }
             }
             .Nothing

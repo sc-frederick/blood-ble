@@ -50,3 +50,15 @@ test "devices that do not fit are counted and reported once" {
     assert s.take()? == .Some(seen("d", -50))
     assert (try s.take()) == .Err(.StaleHandle)
 }
+
+test "a capacity of 0 holds one device, and a closed buffer takes no more" {
+    let s = Sightings.new(ScanFilter {}, 0)
+    assert s.push(seen("a", -50))
+    assert s.take()? == .Some(seen("a", -50))
+    s.lose()
+    assert (try s.take()) == .Err(.Overflow { lost: 1 })
+    s.close()
+    s.lose()
+    assert !s.push(seen("b", -50))
+    assert (try s.take()) == .Err(.StaleHandle)
+}

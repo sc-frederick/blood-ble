@@ -10,15 +10,19 @@
 
 **Backends are layers.** `ble.Central` is a Blood `service`. `ble.bluez.Live` and `ble.testing.Sim` are layers that implement it. A library or application function declares `needs { ble.Central }`, and the program's entry chooses the backend. A new platform adds a package without changing `ble` or its users.
 
-**Sessions are linear.** `ble.attach` returns a `linear` `Session`, so the compiler refuses code that can forget to close it. Characteristic ids carry their session's number, which is never reused, so an id from a closed session fails with `StaleHandle`.
+**Sessions are linear.** `ble.attach` returns a `linear` `Session`, so the compiler refuses code that can forget to close it. Characteristic and descriptor ids carry their session's number. A number is never reused within a process, even by another backend, so an id from a closed session fails with `StaleHandle`.
 
 **sd-bus without callbacks or a C shim.** `ble.bluez` binds the fixed-signature parts of libsystemd's [sd-bus API](https://www.freedesktop.org/software/systemd/man/latest/sd-bus.html) through [Blood's C interface](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/ffi.md). `sd_bus_process` returns each message that has no registered handler, including replies. The backend sends a call, pulls messages and matches the reply by its cookie. C never calls into Blood, every call has a deadline, and signals arrive through the same loop. Calls ask D-Bus not to start the Bluetooth daemon.
 
 **Link loss ends sessions.** BlueZ can reuse every object path after a reconnect, so a path alone cannot tell two connections apart. `attach` subscribes to the device's signals before it takes a snapshot, so no later change is missed. D-Bus keeps each sender's messages in order, and the backend handles them in order. A drop that happens before a read is answered is therefore seen before the answer, and the read fails with `StaleHandle`. `ble/bluez/session_model_tests.blood` checks every interleaving of this protocol for up to three connections, and `ble/bluez/signals.blood` holds the rules for which signals end a session.
 
-**Concurrent calls share one connection.** A lock protects the bus connection and the table of waiting calls, and no call holds it while blocked. Each waiting call polls the bus socket and its own wake signal. The first to wake drains every message in order, records results for all waiting calls and wakes those that finished. Cancelling a task's scope ends its poll, and a reply that arrives later is ignored.
+**Concurrent calls share one connection.** A lock protects the bus connection and the table of waiting calls, and no call holds it while blocked. Each waiting call polls the bus socket and its own wake signal. The first to wake handles the pending messages in order, records results for all waiting calls and wakes those that finished. After 128 messages it lets others have the lock, so heavy traffic cannot hold a call past its deadline. Cancelling a task's scope ends its poll, and a reply that arrives later is ignored.
 
 `attach` takes its snapshot without holding the lock, so another call may handle a disconnect in the meantime. `attach` therefore registers its interest in the device first and starts over if any relevant signal arrived before the session is recorded. The model covers this race too.
+
+**Losing the bus ends everything, once.** If the bus connection fails, or a call that must clean up cannot be sent, signals may have been missed. The backend then ends every session, subscription and scan. The next call that needs no session opens a new connection. The bus and BlueZ release everything the old connection held.
+
+The backend also tracks each match rule until the bus answers. The bus counts identical rules, so withdrawing one it had refused would take away another session's copy.
 
 **Writes have an explicit mode.** Both backends check the characteristic flags and the 512-byte attribute limit ([Bluetooth Core Specification, Vol 3, Part F](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/attribute-protocol--att-.html), §3.2.9). A Write Command must fit in one ATT packet, so its payload is limited to the MTU minus three bytes for the opcode and handle (§3.4.5.3). The backend uses the MTU in the session snapshot or the LE minimum of 23 bytes. It never splits a command or changes the requested mode.
 
@@ -30,9 +34,15 @@ A disconnect can race with delivery after the final check. BlueZ has no atomic o
 
 Values collect in a `ble.Inbox`, which both backends share so that overflow behaves the same. Collection starts before BlueZ is asked, because the first value can arrive before its reply. A value leaves the inbox only when `next` returns it, so cancelling `next` loses nothing. BlueZ may keep a notification session across a reconnect, so the backend stops it whenever a session ends. After a stop, values for that characteristic are ignored until BlueZ answers, so a new subscription never starts with a leftover value.
 
+**Scans combine a snapshot with signals.** BlueZ announces a new device once and then only what changes. A scan first subscribes to those signals, then takes a snapshot, and merges each change into what it knows about the device. A device counts as seen when it appears with a signal strength or when its signal strength or advertised data changes. Known devices that are out of range are therefore not reported.
+
+BlueZ combines the filters of every program that scans, so each sighting is checked against the application's filter again. `ble.Sightings`, which both backends share, keeps one entry for each device until the application takes it. BlueZ allows one scan for each program and adapter, so a second scan fails with `Busy`, and a scan started right after another waits until BlueZ has stopped the first.
+
+**Connecting undoes itself.** BlueZ continues to connect after its caller gives up. If `connect` fails, times out or is cancelled after it asked for a connection, it asks BlueZ to disconnect, unless another session in the same backend uses the device. If the device was already connected, a failure leaves it alone. Reconnecting is left to the application, with `ble.Backoff` for the delays and `Error.is_transient` to tell which failures can pass.
+
 **A narrow foreign boundary.** Only `ble/bluez/sd_bus.blood` calls C. It exchanges ordinary Blood values with the rest of the package. Turning BlueZ's objects into `ble` values is pure code.
 
-**Transport detection.** BlueZ's `Device1.Connected` covers Low Energy and Classic together. When BlueZ exposes its per-transport `Bearer` interfaces, the backend uses them. Without them, a random address proves Low Energy and anything else is reported as `Link.Unspecified`.
+**Transport detection.** BlueZ's `Device1.Connected` covers Low Energy and Classic together. When BlueZ exposes its per-transport `Bearer` interfaces, the backend uses them, including to connect and disconnect, so a Classic connection to the same device is left alone. Without them, a random address proves Low Energy and anything else is reported as `Link.Unspecified`.
 
 [Upstream limitations](docs/upstream.md) lists the compiler problems this design works around.
 
@@ -49,14 +59,10 @@ This section describes the first release. The [roadmap](docs/roadmap.md) says wh
 
 Reference contracts come from [BlueZ GATT](https://bluez.readthedocs.io/en/latest/gatt-api/), [adapter](https://bluez.readthedocs.io/en/latest/adapter-api/) and [device](https://bluez.readthedocs.io/en/latest/device-api/) interfaces. Pin the first experiment to [Blood v0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) so a compiler update cannot silently change the result.
 
-## First milestone
+## First milestone (done)
 
 The example app should work with any paired peripheral exposing the standard Battery Service. Select a device, wait for service resolution, find service `180F`, read characteristic `2A19`, validate the percentage and exit without disturbing the existing connection. A successful battery read proves the basic binding, but leaves asynchronous traffic untested.
 
 This milestone is done. See the [hardware results](docs/hardware-testing.md#results).
 
-Next, verify asynchronous behavior and portability.
-
-- Receive a sequence of known notifications from a test peripheral, perform a write with a response, and confirm the intended bytes arrive in order. Exercise overflow and cancellation.
-- Simulate delayed discovery, duplicate UUIDs, adapter disappearance and BlueZ restart. Confirm stale handles fail and a new session can subscribe again.
-- Exercise the same public API on a second device or a standard test peripheral. Keep vendor commands, real device identifiers, recordings and personal data outside this repository.
+The [roadmap](docs/roadmap.md) tracks what followed.

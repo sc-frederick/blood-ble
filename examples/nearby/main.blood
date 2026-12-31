@@ -1,0 +1,39 @@
+/// Lists Low Energy devices in range for ten seconds. Connects to none of them.
+///
+/// Usage: `nearby [NAME_PREFIX]`.
+namespace nearby
+
+priv fn list_nearby(filter: ble.ScanFilter, time: std.time.Duration) needs { ble.Central, std.sys.Clock, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let scan = ble.scan(filter, 64, std.time.seconds(10))?
+    defer scan.close()
+    let end = std.sys.Clock.now() + time.ns.to_u64()
+    let known: Vec<ble.DeviceId> = []
+    while true {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return }
+        match try scan.next(std.time.nanos(left)) {
+            .Ok(seen) => {
+                if known.contains(seen.device) { continue }
+                known.push(seen.device.clone())
+                std.sys.Stdio.write_out("${seen.address}  ${seen.rssi ?? 0} dBm  ${seen.name.clone() ?? "(no name)"}\n")?
+            }
+            .Err(.TimedOut) => return
+            .Err(.Overflow { .. }) => {}  // Those devices will be seen again.
+            .Err(error) => fail error
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            provide { ble.bluez.Live } {
+                list_nearby(ble.ScanFilter { name_prefix: std.os.args().get_cloned(0) }, std.time.seconds(10))?
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            e => { std.sys.Stdio.eprintln("nearby: $e"); 1 }
+        }
+    }
+}

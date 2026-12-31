@@ -17,6 +17,7 @@ log = open(sys.argv[2], "a", buffering=1)
 ADAPTER = "/org/bluez/hci0"
 DEVICE = "/test/write_peripheral" if "writes" in scenario else ADAPTER + "/dev_C0_00_00_00_00_01"
 SERVICE = DEVICE + "/service0001"
+OTHER = ADAPTER + "/dev_C0_00_00_00_00_09"
 BASE = "-0000-1000-8000-00805f9b34fb"
 XML = """<node>
 <interface name="org.freedesktop.DBus.ObjectManager"><method name="GetManagedObjects">
@@ -69,6 +70,13 @@ def objects():
             char["MTU"] = v("q", 64)
     if scenario.get("bearer"):
         tree[DEVICE]["org.bluez.Bearer.LE1"] = {"Connected": v("b", connected)}
+    if scenario.get("classic"):
+        tree[DEVICE]["org.bluez.Bearer.BREDR1"] = {"Connected": v("b", True)}
+    if scenario.get("other"):
+        tree[OTHER] = {"org.bluez.Device1": {**tree[DEVICE]["org.bluez.Device1"], "Address": v("s", "C0:00:00:00:00:09"), "Connected": v("b", True)}}
+        tree[OTHER + "/service0001"] = {"org.bluez.GattService1": {**tree[SERVICE]["org.bluez.GattService1"], "Device": v("o", OTHER)}}
+        tree[OTHER + "/service0001/char0002"] = {"org.bluez.GattCharacteristic1": {
+            **tree[SERVICE + "/char0002"]["org.bluez.GattCharacteristic1"], "Service": v("o", OTHER + "/service0001")}}
     for i, value in enumerate(scenario.get("descriptors", [])):
         # The last one belongs to the second characteristic.
         parent = "char0003" if i and i + 1 == len(scenario["descriptors"]) else "char0002"
@@ -104,6 +112,8 @@ held = []
 # Devices that scan events have added, by the last byte of their address.
 nearby = {}
 scanners = set()
+# Clients whose StartDiscovery is unanswered.
+starting = set()
 # (client, path) pairs. As with BlueZ, a client can start each characteristic once, and link loss
 # does not end what it started.
 notifiers = set()
@@ -142,6 +152,8 @@ def stream():
 
 def forget_client(_bus, client):
     notifiers.difference_update({pair for pair in notifiers if pair[0] == client})
+    scanners.discard(client)
+    starting.discard(client)
 
 
 def start_notify(sender, path, call):
@@ -271,11 +283,13 @@ def write_value(path, args, call):
 def set_connected(value):
     global connected, resolved
     connected = value
+    unresolved = scenario.get("link", {}).get("never_resolves")
     changed("org.bluez.Bearer.LE1" if scenario.get("bearer") else "org.bluez.Device1", "Connected", value)
     if value:
         changed("org.bluez.Device1", "Connected", True)
         resolved = False
-        GLib.timeout_add(50, resolve)
+        if not unresolved:
+            GLib.timeout_add(50, resolve)
     return False
 
 
@@ -287,6 +301,13 @@ def on_link(sender, interface, method, call):
     if method == "Connect":
         if how.get("error"):
             call.return_dbus_error(how["error"], "scripted failure")
+        elif how.get("already"):
+            # Another program connects first.
+            how.pop("already")
+            set_connected(True)
+            call.return_dbus_error("org.bluez.Error.AlreadyConnected", "already connected")
+        elif connected and interface == "org.bluez.Device1":
+            call.return_value(None)
         elif connected:
             call.return_dbus_error("org.bluez.Error.AlreadyConnected", "already connected")
         elif connecting:
@@ -296,16 +317,28 @@ def on_link(sender, interface, method, call):
             if not how.get("hang"):
                 GLib.timeout_add(how.get("after_ms", 100), finish_connecting)
         return
-    if connecting:
-        connecting.pop().return_dbus_error("org.bluez.Error.Failed", "cancelled")
+    log.write(f"dropped_via={interface}\n")
+    if how.get("disconnect_error"):
+        call.return_dbus_error(how["disconnect_error"], "scripted failure")
+    elif connecting and interface == "org.bluez.Device1":
+        attempt = connecting.pop()
+        if attempt == "foreign":
+            log.write("foreign=cancelled\n")
+        else:
+            attempt.return_dbus_error("org.bluez.Error.Failed", "br-connection-canceled")
         call.return_value(None)
     elif not connected:
+        # BlueZ does not cancel an attempt through the bearer interface.
         call.return_dbus_error("org.bluez.Error.NotConnected", "not connected")
     else:
-        connected = False
-        call.return_value(None)
-        # The announcement may follow the reply.
-        GLib.timeout_add(20, set_connected, False)
+        def down():
+            global connected
+            connected = False
+            call.return_value(None)
+            # The announcement may follow the reply.
+            GLib.timeout_add(20, set_connected, False)
+            return False
+        GLib.timeout_add(how.get("down_ms", 0), down)
 
 
 connecting = []
@@ -314,13 +347,26 @@ connecting = []
 def finish_connecting():
     if connecting:
         call = connecting.pop()
-        if scenario["link"].get("never_resolves"):
+        how = scenario["link"]
+        if how.get("never_resolves"):
             global connected, resolved
             connected, resolved = True, False
             changed("org.bluez.Device1", "Connected", True)
         else:
             set_connected(True)
-        call.return_value(None)
+        if how.get("late_reply"):
+            held.append(call)
+        else:
+            call.return_value(None)
+        if how.get("drops_after_ms"):
+            GLib.timeout_add(how["drops_after_ms"], foreign_reconnect)
+    return False
+
+
+def foreign_reconnect():
+    """The link drops, and another program starts to connect again at once."""
+    set_connected(False)
+    connecting.append("foreign")
     return False
 
 
@@ -355,6 +401,7 @@ def scan_event(event, name=None, details=None):
 
 def on_adapter(sender, method, args, call):
     how = scenario.get("scan", {})
+    Gio.bus_watch_name_on_connection(bus, sender, Gio.BusNameWatcherFlags.NONE, None, forget_client)
     if method == "SetDiscoveryFilter":
         options = args.unpack()[0]
         log.write("filter=" + json.dumps(options, sort_keys=True).replace(" ", "") + "\n")
@@ -365,20 +412,24 @@ def on_adapter(sender, method, args, call):
         elif sender in scanners:
             call.return_dbus_error("org.bluez.Error.InProgress", "already scanning")
         elif how.get("slow_start_ms"):
-            GLib.timeout_add(how.pop("slow_start_ms"), started_scan, sender, call)
+            starting.add(sender)
+            GLib.timeout_add(how.pop("slow_start_ms"), started_scan, sender, call, True)
         else:
             started_scan(sender, call)
+    elif sender in starting:
+        # BlueZ 5.88 does this, and then goes on to scan.
+        call.return_dbus_error("org.bluez.Error.InProgress", "Operation already in progress")
     elif sender not in scanners:
         call.return_dbus_error("org.bluez.Error.Failed", "No discovery started")
     else:
-        def stopped():
-            scanners.discard(sender)
-            call.return_value(None)
-            return False
-        GLib.timeout_add(how.get("slow_stop_ms", 0), stopped)
+        scanners.discard(sender)
+        call.return_value(None)
 
 
-def started_scan(sender, call):
+def started_scan(sender, call, slow=False):
+    if slow and sender not in starting:
+        return False  # It left while the scan was starting.
+    starting.discard(sender)
     scanners.add(sender)
     call.return_value(None)
     for after_ms, *event in scenario.get("scan", {}).get("events", []):
@@ -388,7 +439,10 @@ def started_scan(sender, call):
 
 def on_descriptor(path, method, args, call):
     index = int(path[-4:], 16) - 0x10
-    if scenario.get("error"):
+    if scenario.get("descriptor_loss"):
+        held.append(call)
+        act("link_loss")
+    elif scenario.get("error"):
         call.return_dbus_error(scenario["error"], "scripted failure")
     elif method == "ReadValue":
         call.return_value(GLib.Variant("(ay)", (scenario["descriptors"][index],)))
@@ -466,6 +520,8 @@ bus.register_object(ADAPTER, adapter, on_call, None, None)
 bus.register_object(DEVICE, device, on_call, None, None)
 if scenario.get("bearer"):
     bus.register_object(DEVICE, bearer, on_call, None, None)
+if scenario.get("other"):
+    bus.register_object(OTHER + "/service0001/char0002", characteristic, on_call, None, None)
 for path in objects():
     if "/desc" in path:
         bus.register_object(path, descriptor, on_call, None, None)

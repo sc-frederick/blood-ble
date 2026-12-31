@@ -1,0 +1,11 @@
+/// Lists Low Energy devices in range.
+Package {
+    name: "nearby"
+    src: "."
+    entry: "nearby.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "ble", caps: [] }
+        Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
+    ]
+}

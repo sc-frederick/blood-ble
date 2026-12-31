@@ -1,0 +1,233 @@
+/// Runs one `ble` operation for each line of standard input and answers each with one line.
+///
+/// Usage: `hw_probe ADDRESS`. No command can reach another device. An answer is `ok` with a result
+/// or `err` with an error, after the time taken in milliseconds.
+///
+/// Attributes are written as a UUID, with `#1` for the second one with that UUID, and a descriptor
+/// as `CHARACTERISTIC/DESCRIPTOR`. Values are hexadecimal, with `-` for an empty one.
+namespace hw_probe
+
+/// What one command line can use.
+priv struct Desk {
+    address: str
+    device: Option<ble.DeviceId> = .None
+    session: Option<ble.SessionId> = .None
+    /// A session that ended, for checks on stale ids.
+    old: Option<ble.CharacteristicId> = .None
+    streams: Vec<(str, ble.SubscriptionId)> = []
+    scan: Option<ble.ScanId> = .None
+}
+
+priv fn wrong(detail: str) -> ble.Error { .Backend { code: "usage", detail: detail.clone() } }
+
+priv fn number(text: str) -> i64 fails { ble.Error } {
+    let parsed: Option<i64> = try std.text.parse_i64(text)
+    let .Some(n) = parsed else { fail wrong("not a number: $text") }
+    n
+}
+
+priv fn millis(text: str) -> std.time.Duration fails { ble.Error } { std.time.millis(number(text)?) }
+
+priv fn bytes_of(text: str) -> Vec<u8> fails { ble.Error } {
+    if text == "-" { return [] }
+    std.text.from_hex(text) catch { std.Malformed { .. } => fail wrong("not hexadecimal") }
+}
+
+priv fn hex(value: Vec<u8>) -> str { if value.is_empty() { "-" } else { std.text.to_hex(value) } }
+
+/// Splits `UUID#N` into the UUID and the position among attributes that share it.
+priv fn attribute(text: str) -> (std.Uuid, u64) fails { ble.Error } {
+    let parts = std.text.split(text, "#")
+    let uuid = std.Uuid.parse(parts[0]) catch { std.Malformed { .. } => fail wrong("not a UUID") }
+    (uuid, if parts.len() > 1 { number(parts[1])?.to_u64() } else { 0 })
+}
+
+priv fn Desk.session(d: Desk) -> ble.SessionId fails { ble.Error } {
+    let .Some(session) = d.session else { fail wrong("no session") }
+    session
+}
+
+priv fn Desk.find(d: Desk, text: str) -> ble.Characteristic needs { ble.Central } fails { ble.Error } {
+    let (uuid, position) = attribute(text)?
+    let found: Vec<ble.Characteristic> = []
+    for s in ble.Central.services(d.session()?)? { for c in s.characteristics { if c.uuid == uuid { found.push(c) } } }
+    if position >= found.len() { fail wrong("no such characteristic") }
+    found[position]
+}
+
+priv fn Desk.find_descriptor(d: Desk, text: str) -> ble.DescriptorId needs { ble.Central } fails { ble.Error } {
+    let parts = std.text.split(text, "/")
+    let (uuid, position) = attribute(parts[1])?
+    let found = [x.id for x in ble.Central.descriptors(d.find(parts[0])?.id)? if x.uuid == uuid]
+    if position >= found.len() { fail wrong("no such descriptor") }
+    found[position]
+}
+
+/// The one device this program may use.
+priv fn Desk.device(mut d: Desk) -> ble.DeviceId needs { ble.Central } fails { ble.Error } {
+    if d.device is .Some(id) { return id.clone() }
+    for known in ble.Central.devices()? {
+        if std.text.eq_ignore_ascii_case(known.address, d.address) { d.device = .Some(known.id.clone()); return known.id.clone() }
+    }
+    fail .DeviceNotFound
+}
+
+priv fn Desk.stream(d: Desk, name: str) -> ble.SubscriptionId fails { ble.Error } {
+    for (known, id) in d.streams { if known == name { return id } }
+    fail wrong("no such subscription")
+}
+
+priv fn describe(seen: ble.Advertisement) -> str {
+    let parts: Vec<str> = ["rssi=${seen.rssi ?? 0}", "name=${std.text.to_hex(std.bytes.of_str(seen.name.clone() ?? ""))}"]
+    for uuid in seen.services { parts.push("service=$uuid") }
+    for m in seen.manufacturer_data { parts.push("company${m.company}=${hex(m.data)}") }
+    for s in seen.service_data { parts.push("data-${s.service}=${hex(s.data)}") }
+    std.text.join(parts, " ")
+}
+
+/// Takes `count` numbered values, as the test board sends them, and checks that none is missing
+/// without a report. The first may have any number.
+priv fn count_values(id: ble.SubscriptionId, count: u64, quiet: std.time.Duration) -> str needs { ble.Central } fails { ble.Error } {
+    let received: u64 = 0
+    let lost: u64 = 0
+    let expected: Option<u64> = .None
+    let first: u64 = 0
+    while received + lost < count {
+        match try ble.Central.next(id, quiet) {
+            .Ok(value) => {
+                if value.len() < 4 { fail .Malformed { detail: "short value" } }
+                let n = std.bytes.load_u32_le(value, 0).to_u64()
+                if (expected ?? n) != n { fail .Malformed { detail: "value $n came instead of ${expected ?? 0}" } }
+                for i in 4..value.len() { if value[i] != ((n + i) % 256).to_u8() { fail .Malformed { detail: "value $n is damaged" } } }
+                if received == 0 { first = n }
+                expected = .Some(n + 1)
+                received += 1
+            }
+            .Err(.Overflow { lost: gap }) => {
+                lost += gap
+                if expected is .Some(n) { expected = .Some(n + gap) }
+            }
+            .Err(.TimedOut) => break
+            .Err(error) => fail error
+        }
+    }
+    "received=$received lost=$lost first=$first"
+}
+
+/// How several overlapping operations ended.
+priv fn tally(results: Vec<bool>) -> str { "ok=${results.filter { r => r }.len()} of ${results.len()}" }
+
+priv fn Desk.run(mut d: Desk, words: Vec<str>) -> str needs { ble.Central, std.sys.Clock, std.tasks.Tasks } fails { ble.Error } {
+    match words[0] {
+        "scan" => {
+            // scan SERVICE|- CAPACITY MIN_RSSI|- [any]. Without `any`, only the device is reported.
+            let filter = ble.ScanFilter {
+                services: if words[1] == "-" { [] } else { [attribute(words[1])?.0] }
+                address: if words.len() > 4 { .None } else { .Some(d.address.clone()) }
+                min_rssi: if words[3] == "-" { .None } else { .Some(number(words[3])?) }
+            }
+            d.scan = .Some(ble.Central.start_scan(filter, number(words[2])?.to_u64(), std.time.seconds(10))?)
+            "scanning"
+        }
+        "sighting" => {
+            let .Some(scan) = d.scan else { fail wrong("no scan") }
+            let seen = ble.Central.next_sighting(scan, millis(words[1])?)?
+            if std.text.eq_ignore_ascii_case(seen.address, d.address) { d.device = .Some(seen.device.clone()); describe(seen) } else { "another" }
+        }
+        "stop_scan" => { if d.scan is .Some(scan) { ble.Central.stop_scan(scan) }; "stopped" }
+        "connect" | "attach" => {
+            let device = d.device()?
+            let id = if words[0] == "connect" { ble.Central.connect(device, millis(words[1])?)? } else { ble.Central.attach(device, millis(words[1])?)? }
+            d.session = .Some(id)
+            "attached"
+        }
+        "connect_cancel" => {
+            let device = d.device()?
+            let done: Option<()> = try { with_timeout(millis(words[1])?) { let _ = ble.Central.connect(device, std.time.seconds(30))? } }
+            if done.is_some() { "connected" } else { "cancelled" }
+        }
+        "disconnect" => { ble.Central.disconnect(d.device()?, millis(words[1])?)?; "disconnected" }
+        "attached" => "${ble.Central.is_attached(d.session()?)}"
+        "close" => { ble.Central.detach(d.session()?); "closed" }
+        "services" => std.text.join(["${s.uuid}:${s.characteristics.len()}" for s in ble.Central.services(d.session()?)?], " ")
+        "properties" => {
+            let p = d.find(words[1])?.properties
+            "read=${p.read} write=${p.write} command=${p.write_without_response} notify=${p.notify} indicate=${p.indicate} max=${p.max_write_without_response}"
+        }
+        "read" => hex(ble.Central.read(d.find(words[1])?.id, millis(words[2])?)?)
+        "read_kind" => { let _ = ble.Central.read(d.find(words[1])?.id, millis(words[2])?)?; "read" }
+        "read_cancel" => {
+            let id = d.find(words[1])?.id
+            let done: Option<()> = try { with_timeout(millis(words[2])?) { let _ = ble.Central.read(id, std.time.seconds(30))? } }
+            if done.is_some() { "finished" } else { "cancelled" }
+        }
+        "read_many" => {
+            let id = d.find(words[1])?.id
+            tally(std.tasks.par_map([n for n in 0..number(words[2])?.to_u64()], { _: u64 => (try ble.Central.read(id, std.time.seconds(20))).is_ok() }))
+        }
+        "remember" => { d.old = .Some(d.find(words[1])?.id); "remembered" }
+        "read_old" => {
+            let .Some(id) = d.old else { fail wrong("nothing remembered") }
+            hex(ble.Central.read(id, std.time.seconds(5))?)
+        }
+        "write" => {
+            let mode: ble.WriteMode = if words[3] == "command" { .WithoutResponse } else { .WithResponse }
+            ble.Central.write(d.find(words[1])?.id, bytes_of(words[2])?, mode, millis(words[4])?)?
+            "written"
+        }
+        "write_burst" => {
+            // write_burst UUID COUNT SIZE. Commands, one after another, each filled with its number.
+            let id = d.find(words[1])?.id
+            for n in 0..number(words[2])?.to_u64() { ble.Central.write(id, Vec.filled<u8>(number(words[3])?.to_u64(), (n % 256).to_u8()), .WithoutResponse, std.time.seconds(5))? }
+            "written"
+        }
+        "descriptors" => std.text.join(["${x.uuid}" for x in ble.Central.descriptors(d.find(words[1])?.id)?], " ")
+        "read_descriptor" => hex(ble.Central.read_descriptor(d.find_descriptor(words[1])?, millis(words[2])?)?)
+        "write_descriptor" => { ble.Central.write_descriptor(d.find_descriptor(words[1])?, bytes_of(words[2])?, millis(words[3])?)?; "written" }
+        "subscribe" => {
+            let id = ble.Central.subscribe(d.find(words[1])?.id, number(words[2])?.to_u64(), millis(words[3])?)?
+            d.streams.retain { s => s.0 != words[1] }
+            d.streams.push((words[1].clone(), id))
+            "subscribed"
+        }
+        "next" => hex(ble.Central.next(d.stream(words[1])?, millis(words[2])?)?)
+        "count" => count_values(d.stream(words[1])?, number(words[2])?.to_u64(), millis(words[3])?)?
+        "unsubscribe" => { ble.Central.unsubscribe(d.stream(words[1])?); "unsubscribed" }
+        "sleep" => { std.sys.Clock.sleep(millis(words[1])?); "slept" }
+        _ => fail wrong("unknown command ${words[0]}")
+    }
+}
+
+priv fn serve(address: str) -> u8 needs { ble.Central, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let desk = Desk { address: address.clone() }
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    while true {
+        let next: Option<Option<str>> = try lines.next_line()
+        let .Some(.Some(line)) = next else { return 0 }
+        let words = std.text.split_whitespace(line)
+        if words.is_empty() { continue }
+        let begun = std.sys.Clock.now()
+        let result = try desk.run(words)
+        let took = (std.sys.Clock.now() - begun) / 1_000_000
+        match result {
+            .Ok(text) => std.sys.Stdio.write_out("$took ok $text\n")?
+            .Err(error) => std.sys.Stdio.write_out("$took err $error\n")?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(address) = std.os.args().get_cloned(0) else {
+            std.sys.Stdio.eprintln("usage: hw_probe ADDRESS")
+            return 2
+        }
+        try {
+            provide { ble.bluez.Live } { serve(address)? }
+        } catch {
+            std.sys.IoError { .. } => 1
+            e => { std.sys.Stdio.eprintln("hw_probe: $e"); 1 }
+        }
+    }
+}

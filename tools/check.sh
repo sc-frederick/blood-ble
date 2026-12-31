@@ -13,6 +13,8 @@ blood lint
 mkdir -p out
 blood build "$mode" battery.main -o out/battery
 blood build "$mode" writes.main -o out/writes
+# These need real devices, so they are only built.
+for program in nearby follow hw_probe; do blood build "$mode" "$program.main" -o "out/$program"; done
 out/writes
 blood build "$mode" bus_probe.main -o out/bus_probe
 # The two suites share nothing, so they run at the same time.

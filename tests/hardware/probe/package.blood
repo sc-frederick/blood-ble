@@ -1,0 +1,11 @@
+/// Runs `ble` operations on one real device for `tests/hardware/run.py`.
+Package {
+    name: "hw_probe"
+    src: "."
+    entry: "hw_probe.main"
+    caps: [.Clock, .Env, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "ble", caps: [] }
+        Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
+    ]
+}

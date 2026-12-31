@@ -8,7 +8,8 @@ namespace ble
 /// their handles cannot be forgotten.
 ///
 /// Every backend keeps these promises:
-/// - No operation pairs, connects or disconnects a device.
+/// - No operation pairs a device. Only `connect` and `disconnect` change its connection. A `connect`
+///   that fails ends the connection it was making.
 /// - A session ends when its connection drops, its device or attributes disappear, or the
 ///   Bluetooth service restarts. It never resumes, even if the device reconnects at once.
 /// - Ids from an ended session fail with `Error.StaleHandle`. A read never returns a value from a
@@ -18,8 +19,8 @@ namespace ble
 ///   and writes on it. A write already sent may still take effect.
 /// - Writes use only the requested mode and are never retried automatically.
 /// - Cancelling a task scope ends its waiting operations with `Error.Cancelled`.
-/// - `detach` and `unsubscribe` never wait, so they are safe in a cancelled scope. They accept a
-///   session or subscription that has already ended.
+/// - `detach`, `unsubscribe` and `stop_scan` never wait, so they are safe in a cancelled scope. They
+///   accept a session, subscription or scan that has already ended.
 /// - A subscription delivers values in the order they arrived and never skips one silently. It
 ///   never delivers a value from a later connection.
 /// - A subscription ends with its session. Values that had already arrived can still be taken.
@@ -86,7 +87,8 @@ pub fn attach(device: DeviceId, timeout: std.time.Duration) -> Session needs { C
 /// another connection attempt is running. Use [[Backoff]] to space out further attempts.
 ///
 /// A call that fails, times out or is cancelled also gives up the connection it was making, unless
-/// this backend has a session on it. Closing the session leaves the device connected, so call
+/// this backend has a session on it. BlueZ then forgets a device that is not paired, so the next
+/// attempt can fail with `Error.DeviceNotFound` until a scan finds the device again. Closing the session leaves the device connected, so call
 /// [[disconnect]] when nothing needs it any more.
 pub fn connect(device: DeviceId, timeout: std.time.Duration) -> Session needs { Central } fails { Error } {
     let id = Central.connect(device, timeout)?
@@ -96,7 +98,7 @@ pub fn connect(device: DeviceId, timeout: std.time.Duration) -> Session needs { 
 /// Ends the device's Low Energy connection, including for other programs that use it.
 ///
 /// Every session on the device has ended when this returns. Fails with `Error.NotConnected` if there
-/// is no connection. The device stays paired.
+/// is no connection. BlueZ takes about two seconds. The device stays paired.
 pub fn disconnect(device: DeviceId, timeout: std.time.Duration) needs { Central } fails { Error } {
     Central.disconnect(device, timeout)?
 }
@@ -117,8 +119,9 @@ pub fn scan(filter: ScanFilter, capacity: u64, timeout: std.time.Duration) -> Sc
 /// This scan's id, which other tasks can pass to `Central.next_sighting`.
 pub fn Scan.id(s: Scan) -> ScanId { s.id }
 
-/// Takes the next device seen, waiting for one if there is none. A device is reported again when it
-/// is seen again.
+/// Takes the next device seen, waiting for one if there is none. A device is reported again when
+/// it has news, such as a different signal strength or an advertisement with data. BlueZ may stay
+/// silent about one that keeps sending the same packet without data.
 ///
 /// - `Error.TimedOut` means nothing new was seen in time. Call again to keep waiting.
 /// - `Error.Overflow` marks where sightings were dropped. Later calls return what came after.

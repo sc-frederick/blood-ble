@@ -92,12 +92,11 @@ CASES += [(f"never replays a write after {event}", {"writes": [REQUEST], "during
 CASES += [(f"ignores the late reply after {stop}", {"writes": [REQUEST, "0002:command:02"], "late": True},
            0, "stopped: true, applied: true, busy: true", 1, PROBE, "write_" + stop) for stop in ("timeout", "cancel")]
 
-BATTERY_UUID = '"0000180f-0000-1000-8000-00805f9b34fb"'
 NEAR = {"UUIDs": ["0000180f"], "RSSI": -50}
 CASES += [
     ("scans with a filter, merges what it learns and scans again",
-     {"scan": {"slow_stop_ms": 200, "events": [
-         [50, "add", "02", {**NEAR, "Name": "Near", "TxPower": -4, "ManufacturerData": {"65535": [1, 2]}}],
+     {"scan": {"events": [
+         [50, "add", "02", {**NEAR, "Name": "Near", "TxPower": -4, "ManufacturerData": {"65535": [1, 2], "76": [5]}}],
          [100, "add", "03", {**NEAR, "RSSI": -90}],
          [150, "add", "04", {"RSSI": -50}],
          [200, "add", "05", {"UUIDs": ["0000180f"]}],
@@ -105,30 +104,37 @@ CASES += [
          [300, "change", "04", {"ServiceData": {"0000180f": [9]}}],
          [350, "change", "02", {"ManufacturerData": {"65535": [3]}}],
          [400, "silence", "02"], [450, "remove", "02"], [500, "add", "06", {**NEAR, "classic": True}]]},
-      "filter": '{"DuplicateData":true,"RSSI":-70,"Transport":"le","UUIDs":[' + BATTERY_UUID + ']}'},
-     0, "second: Busy\n01 - -40 tx4 m65535=1.2\n02 Near -50 tx-4 m65535=1.2\n03 - -60\n04 - -50 s6159=9\n02 Near -50 tx-4 m65535=3\nthen: TimedOut\n"
+      "filter": '{"DuplicateData":true,"RSSI":-71,"Transport":"le"}'},
+     0, "second: Busy\n01 - -40 tx4 m65535=1.2\n02 Near -50 tx-4 m65535=1.2 m76=5\n03 - -60\n04 - -50 s6159=9\n02 Near -50 tx-4 m65535=3\nthen: TimedOut\n"
      "again: started\nagain: started\n", 0, PROBE, "scan"),
     ("reports sightings it had no room for or could not decode",
      {"scan": {"events": [[20, "add", "02", NEAR], [40, "add", "03", NEAR], [60, "add", "04", NEAR], [80, "change", "02", {"RSSI": -45}],
                           [500, "change", "02", {"Broken": 1}]]},
       "filter": '{"DuplicateData":true,"Transport":"le"}'},
      0, "01 - -40 tx4 m65535=1.2\n02 - -45\nlost 2\nlost 1\nthen: TimedOut\n", 0, PROBE, "scan_all"),
-    ("stops a scan that BlueZ started too late", {"scan": {"slow_start_ms": 400}},
+    ("abandons a scan that BlueZ is still starting", {"scan": {"slow_start_ms": 400}}, 0, "first: TimedOut\n", 0, PROBE, "scan_late"),
+    ("discards sightings when a scan closes", {}, 0, "then: StaleHandle\n", 0, PROBE, "scan_closed"),
+    ("wakes a waiting task when Bluetooth goes off", {"scan": {"events": [[600, "power_off"]]}}, 0, "01 - -40 tx4 m65535=1.2\nthen: StaleHandle\n", 0, PROBE, "scan_all"),
+    ("matches a name that comes later", {"scan": {"events": [[50, "add", "02", {"RSSI": -50}], [100, "change", "02", {"Name": "Thermo"}]]}},
+     0, "02 Thermo -50\nthen: TimedOut\n", 0, PROBE, "scan_name"),
+    ("scans again after a start that was too slow", {"scan": {"slow_start_ms": 400}},
      0, "first: TimedOut\nsecond: started\nmissing: NotReady\n", 0, PROBE, "scan_fail"),
     ("reports a scan BlueZ refuses", {"scan": {"error": "org.bluez.Error.NotReady"}},
      0, "first: NotReady\nsecond: NotReady\nmissing: NotReady\n", 0, PROBE, "scan_fail"),
     ("wakes a task that waits for a sighting", {}, 0, "cancelled: true, closed: true\n", 0, PROBE, "scan_wait"),
 ]
+CASES += [(f"asks for a signal of at least {least}", {"filter": f'{{"DuplicateData":true,"RSSI":{sent},"Transport":"le"}}'}, 0, "started", 0, PROBE, "scan_rssi", str(least))
+          for least, sent in ((-200, -127), (-127, -127), (-60, -61), (100, 20))]
 CASES += [(f"ends a scan after {event}", {"scan": {"events": [[400, "add", "02", NEAR], [401, event]]}}, 0,
            "01 - -40 tx4 m65535=1.2\n02 - -50\nthen: StaleHandle\n", 0, PROBE, "scan_all") for event in ("power_off", "adapter_removed", "restart")]
 
 LINK = "read: 57\nattached: false, read: StaleHandle\n"
 for bearer in (False, True):
     via = "org.bluez.Bearer.LE1" if bearer else "org.bluez.Device1"
-    down = {"connected": False, "bearer": bearer, "via": via}
+    down = {"connected": False, "bearer": bearer, "via": {via}}
     CASES += [
         (f"connects and disconnects through {via}", {**down, "link": {}}, 0, LINK * 2 + "disconnect: NotConnected\nunknown: DeviceNotFound\n", 2, PROBE, "connect"),
-        (f"gives up a connection that takes too long through {via}", {**down, "link": {"hang": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+        (f"gives up a connection that takes too long through {via}", {**down, "via": {via, "org.bluez.Device1"}, "link": {"hang": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
     ]
 down = {"connected": False}
 CASES += [
@@ -136,6 +142,21 @@ CASES += [
     ("gives up a connection whose services never resolve", {**down, "link": {"never_resolves": True}, "linked": 0}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
     ("reports a device that does not answer", {**down, "link": {"error": "org.bluez.Error.Failed"}, "linked": 0}, 0, "connect: ConnectFailed\n", 0, PROBE, "connect_fail"),
     ("leaves a connection alone when joining it fails", {"connected": True, "resolve_after_ms": 60000, "linked": 1}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ("reports a failed attempt", {**down, "link": {"error": "org.bluez.Error.ConnectionAttemptFailed"}}, 0, "connect: ConnectFailed\n", 0, PROBE, "connect_fail"),
+    ("reports a device that vanished", {**down, "link": {"error": "org.freedesktop.DBus.Error.UnknownObject"}}, 0, "connect: DeviceNotFound\n", 0, PROBE, "connect_fail"),
+    ("uses a connection another program made first", {**down, "bearer": True, "link": {"already": True}, "linked": 1}, 0, "connect: connected\n", 0, PROBE, "connect_fail"),
+    ("leaves a connection another program made first", {**down, "bearer": True, "link": {"already": True, "never_resolves": True}, "linked": 1}, 0, "connect: TimedOut\n", 0, PROBE, "connect_fail"),
+    ("leaves another program's attempt alone after its own link dropped", {**down, "link": {"never_resolves": True, "drops_after_ms": 100}, "linked": 1}, 0,
+     "connect: NotConnected\n", 0, PROBE, "connect_fail"),
+    ("keeps one attempt when another is refused", {**down, "link": {"hang": True}, "linked": 0}, 0, "first: TimedOut, second: Busy, third: TimedOut\n", 0, PROBE, "connect_two"),
+    ("keeps a connection that a session uses", {**down, "link": {"late_reply": True}, "linked": 1}, 0, "first: TimedOut, attached: true\n", 0, PROBE, "connect_late"),
+    ("spares a Classic connection when it gives up", {**down, "bearer": True, "classic": True, "link": {"after_ms": 600}, "linked": 0, "via": {"org.bluez.Bearer.LE1"}}, 0,
+     "connect: TimedOut\n", 0, PROBE, "connect_classic"),
+    ("ends a session that joined during a disconnect", {"link": {"down_ms": 500}}, 0, "disconnected: true, attached: false\n", 0, PROBE, "connect_race"),
+    ("disconnects one device and keeps the other", {"other": True, "link": {}}, 0, "attached: false true, other: 57\n", 1, PROBE, "connect_other"),
+    ("reports a device that vanished before a disconnect", {"link": {"disconnect_error": "org.freedesktop.DBus.Error.UnknownObject"}}, 0, "disconnect: DeviceNotFound\n", 0, PROBE, "connect_gone"),
+    ("ends waiting descriptor calls on link loss", {"descriptors": [[1]], "descriptor_loss": True}, 0, "StaleHandle\nStaleHandle\n", 1, PROBE, "descriptor_loss"),
+    ("sends no descriptor write that is late or stale", {"descriptors": [[1]], "after_first_read": "link_loss", "writes_seen": []}, 0, "TimedOut\nStaleHandle\n", 1, PROBE, "descriptor_idle"),
     ("shares a connection between sessions", {**down, "link": {}, "linked": 1}, 0, "attached: true\n", 0, PROBE, "connect_shared"),
     ("reads and writes descriptors", {"descriptors": [[1], [2], [3]], "values": [[0], [0]], "writes_seen": ["0010:0:0708"]}, 0,
      "10497: 1\n10497: 2\n10497: 3\nnow: 8\nlong: true\n", 4, PROBE, "descriptors"),
@@ -165,7 +186,7 @@ def run_case(case):
             log = os.path.join(tmp, "calls")
             open(log, "w").close()
             if scenario is not None:
-                fake = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_bluez.py"), json.dumps(scenario), log],
+                fake = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_bluez.py"), json.dumps(scenario, default=list), log],
                                         stdout=subprocess.PIPE, text=True, env=env)
                 if fake.stdout.readline().strip() != "ready":
                     return name, "the fake BlueZ did not start"
@@ -190,24 +211,26 @@ def run_case(case):
         allowed.update(("StartNotify", "StopNotify"))
     scans = bool(args) and args[0].startswith("scan")
     if scans:
-        allowed.update(("SetDiscoveryFilter", "StartDiscovery", "StopDiscovery"))
+        allowed.update(("SetDiscoveryFilter", "StartDiscovery"))
         if any(count > 6 for count in rules):
             return name, f"match rules leaked: {rules}"
         rules = []
         # The last listing comes after the scans, except in probes that end with one.
         left = [int(line[9:]) for line in lines if line.startswith("scanners=")][-1]
-        if args[0] in ("scan_fail", "scan_wait") and left:
+        if args[0] in ("scan_fail", "scan_wait", "scan_late") and left:
             return name, "a scan was left running"
         filters = [line[7:] for line in lines if line.startswith("filter=")]
-        if scenario.get("filter", filters[0]) != filters[0]:
-            return name, f"unexpected filter: {filters[0]}"
+        if "filter" in scenario and filters[:1] != [scenario["filter"]]:
+            return name, f"unexpected filter: {filters}"
+    if args and args[0].startswith("descriptor"):
+        allowed.add("WriteValue")
     if args and args[0].startswith("connect"):
         allowed.update(("Connect", "Disconnect"))
         linked = [int(line[7:]) for line in lines if line.startswith("linked=")][-1]
         if scenario.get("linked", linked) != linked:
             return name, "a connection was left behind" if linked else "a connection was dropped"
         used = {line[4:] for line in lines if line.startswith("via=")}
-        if scenario.get("via") and used != {scenario["via"]}:
+        if scenario.get("via") and used != scenario["via"]:
             return name, f"unexpected interface: {used}"
     if scenario and "writes_seen" in scenario:
         allowed.add("WriteValue")
@@ -223,7 +246,7 @@ def run_case(case):
     stress = args in (["stress"], ["stream"], ["stream_churn"])
     if notifies and notifiers[-1] != 0:
         return name, f"notification sessions leaked: {notifiers[-20:]}"
-    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 8 if args and args[0] in ("connect_cancel", "connect_shared") else 4) for count in rules) or (stress and rules[-1] != 0):
+    if any(count > (6 if scenario.get("max_rules") else 20 if stress else 5 if notifies else 8 if args and args[0] in ("connect_cancel", "connect_shared", "connect_two", "connect_late", "connect_race", "connect_other", "connect_fail") else 4) for count in rules) or (stress and rules[-1] != 0):
         return name, f"match rules leaked: {rules[-20:]}"
     if args == ["parallel"] and not 390 < int(output.split("took: ")[1]) < 700:
         return name, f"reads did not overlap:\n{output}"
@@ -236,9 +259,9 @@ def run_case(case):
     return name, None
 
 
-def bus_restart():
+def bus_restart(daemon_first):
     """Replaces the whole bus while a program holds a connection to it."""
-    name = "opens a new bus connection after losing one"
+    name = "opens a new bus connection after losing one" + (" at once" if daemon_first else "")
     with tempfile.TemporaryDirectory() as tmp:
         running, address = [], f"unix:path={tmp}/bus"
         env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address, BLE_PRIVATE_BUS="1")
@@ -252,7 +275,7 @@ def bus_restart():
 
         def tear_down():
             while running:
-                process = running.pop()
+                process = running.pop(0 if daemon_first else -1)
                 process.kill()
                 process.wait()
 
@@ -262,12 +285,12 @@ def bus_restart():
             seen = probe.stdout.readline()
             tear_down()
             os.unlink(f"{tmp}/bus") if os.path.exists(f"{tmp}/bus") else None
-            seen += probe.stdout.readline() + probe.stdout.readline()
+            seen += "".join(probe.stdout.readline() for _ in range(3))
             bring_up()
             seen += probe.communicate("go\n", timeout=30)[0]
         finally:
             tear_down()
-    ok = probe.returncode == 0 and seen == "ready\nread: StaleHandle\nattach: Unavailable\nold: StaleHandle\nagain: 57\n"
+    ok = probe.returncode == 0 and seen == "ready\nscan: StaleHandle\nread: StaleHandle\nattach: Unavailable\nold: StaleHandle\nagain: 57\nscan again: true\n"
     return name, None if ok else seen
 
 
@@ -286,7 +309,7 @@ def no_bus():
 
 
 with ThreadPoolExecutor(8) as pool:
-    results = list(pool.map(run_case, CASES)) + [no_bus(), bus_restart(), probe_guard()]
+    results = list(pool.map(run_case, CASES)) + [no_bus(), bus_restart(False), bus_restart(True), probe_guard()]
 failed = 0
 for name, problem in results:
     print(f"{'FAIL' if problem else 'ok  '} {name}" + (f"\n{problem}" if problem else ""))

@@ -1,0 +1,41 @@
+namespace follow
+
+priv const ADDRESS: str = "C0:00:00:00:00:01"
+
+priv fn sensor() -> Vec<ble.testing.Peripheral> {
+    [ble.testing.Peripheral { address: ADDRESS, link: .Disconnected, services: [ble.testing.Service {
+        uuid: ble.uuid16(0x180f)
+        characteristics: [ble.testing.Characteristic { uuid: ble.uuid16(0x2a19), properties: ble.Properties { read: true, notify: true } }]
+    }] }]
+}
+
+/// Sends one level as soon as something listens.
+priv fn send(level: u8) needs { ble.testing.Control, std.sys.Clock } {
+    while !ble.testing.Control.notify(ADDRESS, ble.uuid16(0x2a19), [level]) { std.sys.Clock.sleep(std.time.millis(100)) }
+}
+
+@tag("vm") test "keeps following through link loss and failed attempts" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Stdio.Capture, ble.testing.Sim(sensor()) } {
+        scope {
+            let done = fork { (try follow(ADDRESS, 3)).is_ok() }
+            send(80)
+            ble.testing.Control.fail_next_connect(.ConnectFailed { detail: "out of range" })
+            ble.testing.Control.fail_next_connect(.DeviceNotFound)
+            ble.testing.Control.lose_link(ADDRESS)
+            send(79)
+            send(78)
+            assert done.join_ok()
+        }
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "80%\n79%\n78%\n"
+        assert ble.testing.Control.open_sessions() == 0
+        assert ble.testing.Control.open_scans() == 0
+        assert ble.testing.Control.is_connected(ADDRESS)
+    }
+}
+
+test "stops at an error that waiting cannot fix" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, ble.testing.Sim(sensor()) } {
+        ble.testing.Control.fail_next_connect(.NotPermitted { detail: "pairing needed" })
+        assert (try follow(ADDRESS, 1)) is .Err(.NotPermitted { .. })
+    }
+}

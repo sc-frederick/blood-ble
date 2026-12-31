@@ -213,6 +213,15 @@ priv fn is_classic_only(device: Object) -> bool {
     device.interface(BEARER_CLASSIC).is_some() && device.interface(BEARER_LE).is_none()
 }
 
+/// Reports whether `device` has a Classic connection that BlueZ shows separately.
+priv fn has_classic_link(objects: [Object], device: str) -> bool fails { ble.Error } {
+    for o in objects {
+        if o.path != device { continue }
+        if o.interface(BEARER_CLASSIC) is .Some(classic) { return classic.flag("Connected", false)? }
+    }
+    false
+}
+
 /// Whether a device can be used now.
 @derive(Copy, Eq, Show)
 priv enum Readiness { Missing, Disconnected, Discovering, Ready }
@@ -315,6 +324,8 @@ priv fn map_error(name: str, detail: str) -> ble.Error {
         "org.bluez.Error.NotConnected" => .NotConnected
         "org.bluez.Error.NotReady" => .NotReady { detail: detail.clone() }
         "org.bluez.Error.InvalidValueLength" => .InvalidValueLength
+        // The peripheral refused the length. BlueZ uses one error for several ATT codes.
+        "org.bluez.Error.InvalidArguments" if detail == "Invalid Length" => .InvalidValueLength
         "org.bluez.Error.InProgress" => .Busy
         "org.bluez.Error.NotSupported" => .Unsupported { detail: detail.clone() }
         "org.bluez.Error.NotPermitted" | "org.bluez.Error.NotAuthorized" => .NotPermitted { detail: detail.clone() }

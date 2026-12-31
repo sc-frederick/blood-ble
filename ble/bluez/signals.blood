@@ -103,6 +103,20 @@ priv fn ends_session(signal: Signal, device: str) -> bool {
     }
 }
 
+/// Reports whether `signal` says that the connection to `device` is over.
+priv fn ends_link(signal: Signal, device: str) -> bool {
+    match signal {
+        .PropertiesChanged { path, interface, changed, .. } => {
+            if path != device || (interface != DEVICE && interface != BEARER_LE) { return false }
+            for p in changed { if p.name == "Connected" && p.value == .Flag(false) { return true } }
+            false
+        }
+        .InterfacesRemoved { path, interfaces } => path == device && interfaces.contains(DEVICE)
+        .OwnerChanged { name } => name == BLUEZ
+        .InterfacesAdded(_) | .Unreadable => false
+    }
+}
+
 /// Reports whether `signal` could make a snapshot of `device` out of date.
 priv fn concerns(signal: Signal, device: str) -> bool {
     match signal {

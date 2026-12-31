@@ -10,3 +10,12 @@ test "odd limits still give a usable delay" {
     assert b.next().ns == 1
     assert b.next().ns == 1
 }
+
+test "only failures that can pass are transient" {
+    for e in [Error.Unavailable { detail: "" }, Error.NotReady { detail: "" }, Error.NotConnected, Error.ConnectFailed { detail: "" }, Error.Busy, Error.TimedOut, Error.StaleHandle] {
+        assert e.is_transient()
+    }
+    for e in [Error.DeviceNotFound, Error.NotPermitted { detail: "" }, Error.AccessDenied { detail: "" }, Error.Cancelled, Error.Unsupported { detail: "" }, Error.InvalidValueLength, Error.Malformed { detail: "" }] {
+        assert !e.is_transient()
+    }
+}

@@ -110,6 +110,8 @@ priv struct World {
     sessions: Vec<SimSession> = []
     scans: Vec<SimScan> = []
     connect_failures: std.VecDeque<ble.Error>
+    /// Peripherals that a waiting call is connecting to.
+    dialling: Vec<u64> = []
     read_failures: std.VecDeque<ble.Error>
     write_failures: std.VecDeque<ble.Error>
     writes: Vec<Write> = []
@@ -219,9 +221,16 @@ priv fn World.attach(mut w: World, device: ble.DeviceId, bell: std.sync.Channel<
 }
 
 /// Connects if needed, then attaches. A stalled device keeps the attempt waiting.
-priv fn World.connect(mut w: World, device: ble.DeviceId, bell: std.sync.Channel<bool>) -> Step<ble.SessionId> fails { ble.Error } {
+///
+/// `dialling` receives the peripheral once this call is the one connecting to it.
+priv fn World.connect(mut w: World, device: ble.DeviceId, mut dialling: Option<u64>, bell: std.sync.Channel<bool>) -> Step<ble.SessionId> fails { ble.Error } {
     let .Some(at) = w.find(device.raw()) else { fail .DeviceNotFound }
     if !w.peripherals[at].link.is_attachable() {
+        if dialling.is_none() {
+            if w.dialling.contains(at) { fail .Busy }
+            w.dialling.push(at)
+            dialling = .Some(at)
+        }
         if w.stalled.contains(at) { return .Wait { ticket: w.enlist(.Attach { peripheral: at }, bell) } }
         if w.connect_failures.pop_front() is .Some(error) { fail error.clone() }
         if !w.peripherals[at].connectable { fail .ConnectFailed { detail: "the simulated device accepts no connections" } }
@@ -564,11 +573,13 @@ priv fn next(world: std.sync.Shared<std.sync.Mutex<World>>, subscription: ble.Su
 }
 
 priv fn connect(world: std.sync.Shared<std.sync.Mutex<World>>, device: ble.DeviceId, timeout: std.time.Duration) -> ble.SessionId needs { std.sys.Clock } fails { ble.Error } {
+    let dialling: Option<u64> = .None
+    defer if dialling is .Some(at) { std.sync.Shared.with_mutex(world) { mut w => w.dialling.retain { d => d != at } } }
     let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)
     while !std.tasks.scope_cancelled() {
-        let step = std.sync.Shared.with_mutex(world) { mut w => w.connect(device, bell)? }
+        let step = std.sync.Shared.with_mutex(world) { mut w => w.connect(device, mut dialling, bell)? }
         match move step {
             .Done(value) => return value
             .Wait { ticket } => wait(world, bell, ticket, until)?
@@ -606,6 +617,7 @@ priv fn read_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.D
 }
 
 priv fn write_descriptor(world: std.sync.Shared<std.sync.Mutex<World>>, id: ble.DescriptorId, value: [u8], timeout: std.time.Duration) needs { std.sys.Clock } fails { ble.Error } {
+    if timeout.ns <= 0 { fail .TimedOut }
     let until = deadline(timeout)
     let bell = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move bell)

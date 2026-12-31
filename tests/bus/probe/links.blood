@@ -172,3 +172,144 @@ priv fn probe_descriptors() -> u8 needs { ble.Central, std.sys.Stdio } fails { b
     std.sys.Stdio.write_out("long: ${(try session.write_descriptor(first, long, SOON)) is .Err(.InvalidValueLength)}\n")?
     0
 }
+
+/// Gives up a scan that is starting, then does nothing for a while. BlueZ must not go on scanning.
+priv fn probe_scan_late() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("first: ${scan_result(ble.ScanFilter {}, std.time.millis(200))}\n")?
+    std.sys.Clock.sleep(std.time.millis(700))
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Closes a scan that still holds a sighting.
+priv fn probe_scan_closed() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let scan = ble.Central.start_scan(ble.ScanFilter {}, 8, SOON)?
+    ble.Central.stop_scan(scan)
+    print_sightings(scan, SOON)?
+    0
+}
+
+priv fn probe_scan_name() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let scan = ble.scan(ble.ScanFilter { name_prefix: .Some("Thermo") }, 8, SOON)?
+    defer scan.close()
+    print_sightings(scan.id(), std.time.millis(500))?
+    0
+}
+
+/// Scans with the weakest signal given as the second argument.
+priv fn probe_scan_rssi() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Env } fails { ble.Error, std.sys.IoError } {
+    let least: Option<i64> = try std.text.parse_i64(std.os.args().get_cloned(1) ?? "")
+    std.sys.Stdio.write_out("${scan_result(ble.ScanFilter { min_rssi: least }, SOON)}\n")?
+    0
+}
+
+priv fn connect_result(device: ble.DeviceId, timeout: std.time.Duration) -> str needs { ble.Central } {
+    match try ble.Central.connect(device, timeout) { .Ok(_) => "connected", .Err(error) => error_name(error) }
+}
+
+/// Connects twice at once. The second attempt is refused and must not disturb the first.
+priv fn probe_connect_two() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let result = scope {
+        let first = fork { connect_result(device, std.time.millis(600)) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let second = connect_result(device, std.time.millis(50))
+        "first: ${first.join_ok()}, second: $second"
+    }
+    // The first attempt was cancelled, so this one may start as soon as BlueZ confirms that.
+    std.sys.Stdio.write_out("$result, third: ${connect_result(device, std.time.millis(300))}\n")?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// A session joins a connection while the call that made it still waits for its reply and gives up.
+priv fn probe_connect_late() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let result = scope {
+        let first = fork { connect_result(device, std.time.millis(600)) }
+        std.sys.Clock.sleep(std.time.millis(350))
+        let joined = try ble.Central.attach(device, SOON)
+        let ended = first.join_ok()
+        std.sys.Clock.sleep(std.time.millis(100))
+        let alive = if joined is .Ok(id) { ble.Central.is_attached(id) } else { false }
+        "first: $ended, attached: $alive"
+    }
+    std.sys.Stdio.write_out("$result\n")?
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Gives up on a device that also has a Classic connection. The Low Energy one comes up afterwards.
+priv fn probe_connect_classic() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("connect: ${connect_result(scripted_device()?, std.time.millis(300))}\n")?
+    std.sys.Clock.sleep(std.time.millis(500))
+    let _ = ble.Central.adapters()?
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = ble.Central.adapters()?
+    0
+}
+
+/// Attaches while a disconnect is under way.
+priv fn probe_disconnect_race() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    let result = scope {
+        let ending = fork { (try ble.disconnect(device, SOON)).is_ok() }
+        std.sys.Clock.sleep(std.time.millis(150))
+        let joined = try ble.Central.attach(device, SOON)
+        let ended = ending.join_ok()
+        let alive = if joined is .Ok(id) { ble.Central.is_attached(id) } else { true }
+        "disconnected: $ended, attached: $alive"
+    }
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}
+
+/// Disconnects one of two devices.
+priv fn probe_disconnect_other() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let devices = ble.Central.devices()?
+    let first = ble.attach(devices[0].id, SOON)?
+    defer first.close()
+    let second = ble.attach(devices[1].id, SOON)?
+    defer second.close()
+    ble.disconnect(devices[0].id, SOON)?
+    let value = outcome(second, first_characteristic(second)?)
+    std.sys.Stdio.write_out("attached: ${first.is_attached()} ${second.is_attached()}, other: $value\n")?
+    0
+}
+
+/// Disconnects a device that BlueZ forgets at that moment.
+priv fn probe_disconnect_gone() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let result = if (try ble.disconnect(scripted_device()?, SOON)) is .Err(error) { error_name(error) } else { "disconnected" }
+    std.sys.Stdio.write_out("disconnect: $result\n")?
+    0
+}
+
+/// Loses the link while a descriptor call waits.
+priv fn probe_descriptor_loss() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+    let device = scripted_device()?
+    for writing in [false, true] {
+        let session = ble.attach(device, SOON)?
+        defer session.close()
+        let id = session.descriptors(first_characteristic(session)?)?[0].id
+        let failed: Option<ble.Error> = if writing {
+            (try session.write_descriptor(id, [1], std.time.seconds(1))).err()
+        } else {
+            (try session.read_descriptor(id, std.time.seconds(1))).err()
+        }
+        std.sys.Stdio.write_out("${if failed is .Some(error) { error_name(error) } else { "answered" }}\n")?
+    }
+    0
+}
+
+/// Writes to a descriptor too late, then after a loss that nobody has noticed yet. Neither is sent.
+priv fn probe_descriptor_idle() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
+    let session = ble.attach(scripted_device()?, SOON)?
+    defer session.close()
+    let id = session.descriptors(first_characteristic(session)?)?[0].id
+    if (try session.write_descriptor(id, [1], std.time.nanos(0))) is .Err(error) { std.sys.Stdio.write_out("${error_name(error)}\n")? }
+    let _ = session.read(first_characteristic(session)?, SOON)?
+    std.sys.Clock.sleep(std.time.millis(150))
+    if (try session.write_descriptor(id, [1], SOON)) is .Err(error) { std.sys.Stdio.write_out("${error_name(error)}\n")? }
+    0
+}

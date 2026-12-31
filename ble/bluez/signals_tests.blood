@@ -69,3 +69,16 @@ test "anything that could end a session also outdates a snapshot" {
     }
     assert !concerns(changed("${WATCHED}0", DEVICE, "Connected", false), WATCHED)
 }
+
+test "a removed descriptor ends the session" {
+    assert ends_session(.InterfacesRemoved { path: "/d/service0001/char0002/desc0010", interfaces: [GATT_DESCRIPTOR] }, "/d")
+}
+
+test "only the end of the connection ends a link" {
+    for (path, interface, on, expected) in [("/d", DEVICE, false, true), ("/d", BEARER_LE, false, true), ("/d", DEVICE, true, false), ("/d", BEARER_CLASSIC, false, false), ("/e", DEVICE, false, false)] {
+        assert ends_link(.PropertiesChanged { path: path.clone(), interface: interface.clone(), changed: [Property { name: "Connected", value: .Flag(on) }], invalidated: [] }, "/d") == expected
+    }
+    assert !ends_link(.PropertiesChanged { path: "/d", interface: DEVICE, changed: [Property { name: "ServicesResolved", value: .Flag(false) }], invalidated: [] }, "/d")
+    assert ends_link(.InterfacesRemoved { path: "/d", interfaces: [DEVICE] }, "/d")
+    assert ends_link(.OwnerChanged { name: BLUEZ }, "/d")
+}

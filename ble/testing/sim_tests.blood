@@ -490,3 +490,99 @@ test "descriptors belong to their characteristic and keep what is written" {
         assert (try session.descriptors(characteristics[0].id)) == .Err(.StaleHandle)
     }
 }
+
+@tag("vm") test "a task that waits for a sighting wakes for one, and when the scan ends" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(neighbours()) } {
+        for ending in [0u8, 1, 2] {
+            // The filter leaves only the device that is not advertising yet.
+            let scan = ble.Central.start_scan(ble.ScanFilter { address: .Some("C0:00:00:00:00:03") }, 8, soon())?
+            let begun = std.sys.Clock.now()
+            let result = scope {
+                let waiting = fork { try ble.Central.next_sighting(scan, std.time.seconds(60)) }
+                std.tasks.fiber_sleep(100_000_000)
+                if ending == 0 { Control.advertise("C0:00:00:00:00:03", -30) } else if ending == 1 { Control.interrupt_scan() } else { ble.Central.stop_scan(scan) }
+                waiting.join_ok()
+            }
+            if ending == 0 { assert result is .Ok(_) } else { assert result == .Err(.StaleHandle) }
+            assert std.sys.Clock.now() - begun < 1_000_000_000
+            ble.Central.stop_scan(scan)
+        }
+    }
+}
+
+@tag("vm") test "one task connects at a time, and resuming lets it finish" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(neighbours()) } {
+        Control.stall(ADDRESS)
+        let (first, second) = scope {
+            let first = fork { try ble.Central.connect(id(), std.time.seconds(60)) }
+            std.tasks.fiber_sleep(100_000_000)
+            let second = try ble.Central.connect(id(), soon())
+            Control.resume(ADDRESS)
+            (first.join_ok(), second)
+        }
+        assert first is .Ok(_)
+        assert second == .Err(.Busy)
+        // The attempt is over, so another may start.
+        ble.disconnect(id(), soon())?
+        assert (try ble.Central.connect(id(), soon())) is .Ok(_)
+    }
+}
+
+@tag("vm") test "descriptors follow stalls and scripted failures" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Sim(neighbours()) } {
+        let session = ble.connect(id(), soon())?
+        defer session.close()
+        let d = session.descriptors(session.services()?[0].characteristics[0].id)?[0].id
+        Control.fail_next_read(.Busy)
+        assert (try session.read_descriptor(d, soon())) == .Err(.Busy)
+        Control.fail_next_write(.Busy)
+        assert (try session.write_descriptor(d, [1], soon())) == .Err(.Busy)
+        assert (try session.write_descriptor(d, [1], std.time.nanos(0))) == .Err(.TimedOut)
+        Control.stall(ADDRESS)
+        assert (try session.read_descriptor(d, soon())) == .Err(.TimedOut)
+        assert (try session.write_descriptor(d, [1], soon())) == .Err(.TimedOut)
+        Control.resume(ADDRESS)
+        assert session.read_descriptor(d, soon())? == [79, 107]
+    }
+}
+
+test "queued connection failures come in order and only for real attempts" {
+    provide { std.sys.Clock.Fixed, Sim(neighbours()) } {
+        Control.fail_next_connect(.Busy)
+        Control.fail_next_connect(.TimedOut)
+        assert (try ble.Central.connect(id(), soon())) == .Err(.Busy)
+        assert (try ble.Central.connect(id(), soon())) == .Err(.TimedOut)
+        let _ = ble.Central.connect(id(), soon())?
+        Control.fail_next_connect(.Busy)
+        assert (try ble.Central.connect(id(), soon())) is .Ok(_)
+        ble.disconnect(id(), soon())?
+        assert (try ble.Central.connect(id(), soon())) == .Err(.Busy)
+    }
+}
+
+test "a sighting carries everything the device advertises, and connected devices are not seen" {
+    let beacon = Peripheral {
+        address: ADDRESS, name: .Some("Beacon"), link: .Disconnected, rssi: -42, tx_power: .Some(4)
+        manufacturer_data: [ble.ManufacturerData { company: 65535, data: [1] }]
+        service_data: [ble.ServiceData { service: ble.uuid16(0x1809), data: [2] }]
+    }
+    provide { std.sys.Clock.Fixed, Sim([beacon, Peripheral { address: "C0:00:00:00:00:02" }]) } {
+        let scan = ble.scan(ble.ScanFilter {}, 8, soon())?
+        defer scan.close()
+        assert scan.next(soon())? == ble.Advertisement {
+            device: id(), address: ADDRESS, name: .Some("Beacon"), rssi: .Some(-42), tx_power: .Some(4)
+            manufacturer_data: [ble.ManufacturerData { company: 65535, data: [1] }]
+            service_data: [ble.ServiceData { service: ble.uuid16(0x1809), data: [2] }]
+        }
+        assert (try scan.next(std.time.nanos(0))) == .Err(.TimedOut)
+    }
+}
+
+test "disconnecting one device leaves sessions on others alone" {
+    provide { std.sys.Clock.Fixed, Sim([Peripheral { address: ADDRESS }, Peripheral { address: "C0:00:00:00:00:02" }]) } {
+        let other = ble.attach(ble.DeviceId.from_raw("C0:00:00:00:00:02"), soon())?
+        defer other.close()
+        ble.disconnect(id(), soon())?
+        assert other.is_attached()
+    }
+}

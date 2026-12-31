@@ -1,0 +1,12 @@
+/// Follows a value and reconnects when the link drops.
+Package {
+    name: "follow"
+    src: "."
+    entry: "follow.main"
+    caps: [.Clock, .Env, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "ble", caps: [] }
+        Dep { name: "ble.bluez", caps: [.Clock, .Net], allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "ble.testing", caps: [.Clock] }]
+}

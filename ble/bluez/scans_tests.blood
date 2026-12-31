@@ -93,3 +93,30 @@ test "a scan picks an adapter that is switched on" {
     }
     assert (try pick_adapter([adapter("/org/bluez/hci0", false)], .None)) is .Err(.NotReady { .. })
 }
+
+test "a name or service that comes later counts while the device is in range" {
+    let known: Vec<Object> = []
+    let _ = observe(mut known, .InterfacesAdded(near([rssi(-40)])), HCI)
+    let .Seen(named) = observe(mut known, change([Property { name: "Name", value: .Text("Thermo") }], []), HCI) else { assert false; return }
+    assert named.name == .Some("Thermo")
+    let services = Property { name: "UUIDs", value: .Texts(["00001809-0000-1000-8000-00805f9b34fb"]) }
+    let .Seen(listed) = observe(mut known, change([services.clone()], []), HCI) else { assert false; return }
+    assert listed.services == [ble.uuid16(0x1809)]
+    let _ = observe(mut known, change([], ["RSSI"]), HCI)
+    assert observe(mut known, change([services], []), HCI) == .Nothing
+    assert observe(mut known, change([Property { name: "AdvertisingData", value: .Skipped("a{yv}") }], []), HCI) is .Seen(_)
+}
+
+test "a device announced twice is known once, with its latest details" {
+    let known: Vec<Object> = []
+    let _ = observe(mut known, .InterfacesAdded(near([rssi(-40)])), HCI)
+    assert strength(observe(mut known, .InterfacesAdded(near([rssi(-20)])), HCI)) == .Some(-20)
+    assert known.len() == 1
+}
+
+test "adapters whose numbers start alike are kept apart" {
+    let known: Vec<Object> = []
+    let far = near([rssi(-40)])
+    far.path = "/org/bluez/hci10/dev_C0_00_00_00_00_02"
+    assert seed(mut known, [far], "/org/bluez/hci1").is_empty()
+}

@@ -384,7 +384,12 @@ priv fn probe_bus_restart() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Cl
     let session = ble.attach(device, std.time.seconds(5))?
     defer session.close()
     let id = first_characteristic(session)?
+    let scan = ble.scan(ble.ScanFilter { min_rssi: .Some(0) }, 1, std.time.seconds(5))?
+    defer scan.close()
     std.sys.Stdio.write_out("ready\n")?
+    // The scan must end like any other, even for a call that was already waiting.
+    let ended = match try scan.next(std.time.seconds(20)) { .Err(.StaleHandle) => "StaleHandle", _ => "something else" }
+    std.sys.Stdio.write_out("scan: $ended\n")?
     while session.is_attached() { std.sys.Clock.sleep(std.time.millis(10)) }
     std.sys.Stdio.write_out("read: ${outcome(session, id)}\n")?
     let attach = match try ble.Central.attach(device, std.time.seconds(5)) {
@@ -397,6 +402,9 @@ priv fn probe_bus_restart() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Cl
     defer again.close()
     std.sys.Stdio.write_out("old: ${outcome(session, id)}\n")?
     std.sys.Stdio.write_out("again: ${outcome(again, first_characteristic(again)?)}\n")?
+    let fresh = ble.scan(ble.ScanFilter {}, 1, std.time.seconds(5))?
+    fresh.close()
+    std.sys.Stdio.write_out("scan again: true\n")?
     0
 }
 
@@ -456,6 +464,18 @@ pub fn main() -> u8 {
                     "rule_limit" => probe_rule_limit()?
                     "bus_restart" => probe_bus_restart()?
                     "scan" => probe_scan()?
+                    "scan_late" => probe_scan_late()?
+                    "scan_closed" => probe_scan_closed()?
+                    "scan_name" => probe_scan_name()?
+                    "scan_rssi" => probe_scan_rssi()?
+                    "connect_two" => probe_connect_two()?
+                    "connect_late" => probe_connect_late()?
+                    "connect_classic" => probe_connect_classic()?
+                    "connect_race" => probe_disconnect_race()?
+                    "connect_other" => probe_disconnect_other()?
+                    "connect_gone" => probe_disconnect_gone()?
+                    "descriptor_loss" => probe_descriptor_loss()?
+                    "descriptor_idle" => probe_descriptor_idle()?
                     "scan_all" => probe_scan_all()?
                     "scan_fail" => probe_scan_fail()?
                     "scan_wait" => probe_scan_wait()?
