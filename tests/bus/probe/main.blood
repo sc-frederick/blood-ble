@@ -15,7 +15,19 @@ priv fn first_characteristic(session: ble.Session) -> ble.CharacteristicId needs
     session.services()?[0].characteristics[0].id
 }
 
-priv fn probe() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, std.sys.IoError } {
+/// Attaches, retrying while a restarting daemon is away.
+priv fn attach_again(device: ble.DeviceId) -> ble.Session needs { ble.Central, std.sys.Clock } fails { ble.Error } {
+    for _ in 0..100 {
+        match move try ble.attach(device, std.time.seconds(5)) {
+            .Ok(session) => return session
+            .Err(.Unavailable { .. }) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(error) => fail error
+        }
+    }
+    fail .TimedOut
+}
+
+priv fn probe() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock } fails { ble.Error, std.sys.IoError } {
     let device = ble.Central.devices()?[0].id.clone()
     {
         let session = ble.attach(device, std.time.seconds(5))?
@@ -27,7 +39,7 @@ priv fn probe() -> u8 needs { ble.Central, std.sys.Stdio } fails { ble.Error, st
         std.sys.Stdio.write_out("second: ${outcome(session, id)}\n")?
         std.sys.Stdio.write_out("attached: ${session.is_attached()}\n")?
     }
-    let session = ble.attach(device, std.time.seconds(5))?
+    let session = attach_again(device)?
     defer session.close()
     std.sys.Stdio.write_out("again: ${outcome(session, first_characteristic(session)?)}\n")?
     0
