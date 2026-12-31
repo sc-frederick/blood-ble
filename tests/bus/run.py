@@ -221,7 +221,9 @@ def run_case(case):
                     return name, "the fake BlueZ did not start"
             start = time.monotonic()
             try:
-                got = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=30)
+                # The "backlog" event closes the fake's output, so that the probe knows when to go on.
+                waits = scenario and scenario.get("after_first_read") == "backlog"
+                got = subprocess.run([program, *args], env=env, stdin=fake.stdout if waits else subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
             except subprocess.TimeoutExpired as stuck:
                 return name, f"no exit after 30 s, output:\n{stuck.stdout!r}"
             took = time.monotonic() - start

@@ -32,9 +32,10 @@ priv fn probe_write(probe: str) -> u8 needs { ble.Central, std.sys.Clock, std.sy
             std.sys.Stdio.write_out("stale: ${again is .Err(.StaleHandle)}\n")?
         }
         "write_backlog" => {
-            // The read makes the fake queue thousands of signals and then drop the link. Nobody handles them.
+            // The read makes the fake send thousands of signals and then drop the link. Nobody handles them.
             let _ = session.read(id, timeout)?
-            std.sys.Clock.sleep(std.time.millis(1500))
+            // The input ends when the bus has them all.
+            let _ = std.sys.Stdio.read_all_bytes(8)?
             let late = try session.write(id, bytes, .WithoutResponse, std.time.seconds(10))
             std.sys.Stdio.write_out("stale: ${late is .Err(.StaleHandle)}\n")?
         }

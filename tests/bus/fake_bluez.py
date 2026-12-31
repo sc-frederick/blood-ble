@@ -251,6 +251,9 @@ def act(event):
         for level in range(3000):
             emit(DEVICE, "org.freedesktop.DBus.Properties", "PropertiesChanged", "(sa{sv}as)", "org.bluez.Device1", {"RSSI": GLib.Variant("n", -level % 100)}, [])
         act("link_loss")
+        # Once the bus has answered this, it holds all of the above. Closing the output tells the probe.
+        bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId", None, None, 0, -1, None)
+        os.close(1)
     elif event == "unrelated":
         changed("org.bluez.Device1", "Connected", False, path=DEVICE[:-1] + "2")
         changed("org.bluez.Bearer.BREDR1", "Connected", False)

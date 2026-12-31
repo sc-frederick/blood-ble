@@ -54,7 +54,15 @@ priv fn probe_parallel() -> u8 needs { ble.Central, std.sys.Stdio, std.sys.Clock
     defer session.close()
     let ids = [c.id for c in session.services()?[0].characteristics]
     let start = std.sys.Clock.now()
-    let values = std.tasks.par_map(ids, { id: ble.CharacteristicId => (try ble.Central.read(id, std.time.seconds(5))).ok() ?? [] })
+    let five = std.time.seconds(5)
+    // Not `par_map`, which reads one at a time on a single core.
+    let values = scope {
+        let a = fork { (try ble.Central.read(ids[0], five)).ok() ?? [] }
+        let b = fork { (try ble.Central.read(ids[1], five)).ok() ?? [] }
+        let c = fork { (try ble.Central.read(ids[2], five)).ok() ?? [] }
+        let d = fork { (try ble.Central.read(ids[3], five)).ok() ?? [] }
+        [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok()]
+    }
     let took = elapsed_ms(start)
     std.sys.Stdio.write_out("values: ${std.text.join(["${v[0]}" for v in values if !v.is_empty()], ",")}\n")?
     std.sys.Stdio.write_out("took: $took\n")?

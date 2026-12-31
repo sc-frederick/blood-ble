@@ -92,6 +92,8 @@ handle(answer?)
 
 Cancelling a task's scope ends its call with `Cancelled`.
 
+Use `fork` for calls that should wait at the same time. `std.tasks.par_map` runs only a few at once on a machine with few cores.
+
 ### Handle errors
 
 Every operation fails with `ble.Error`. Match on the cases you can handle and show `error.message()` for the rest. If the device answers with an error code of its own, you get `Rejected { code }`.
