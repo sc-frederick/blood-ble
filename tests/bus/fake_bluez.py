@@ -8,6 +8,7 @@ import json
 import os
 import random
 import sys
+import time
 
 from gi.repository import Gio, GLib
 
@@ -216,8 +217,10 @@ def start_notify(sender, path, call):
         GLib.timeout_add(after_ms, lambda value=value: (sender, path) in notifiers and notify(path, [value]))
     if scenario.get("dies_after_ms"):
         GLib.timeout_add(scenario["dies_after_ms"], act, "notify_off")
-    for burst in range(scenario.get("flood", 0)):
-        GLib.timeout_add(burst, lambda: [notify(path, [0]) for _ in range(400)] and False)
+    if scenario.get("flood_ms"):
+        # For a set time, not a set number, because a slow machine would answer nothing else until it had sent them all.
+        end = time.monotonic() + scenario["flood_ms"] / 1000
+        GLib.timeout_add(1, lambda: [notify(path, [0]) for _ in range(100)] and time.monotonic() < end)
     if scenario.get("during_notify"):
         GLib.timeout_add(1000, act, scenario["during_notify"])
 

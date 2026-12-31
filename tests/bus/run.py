@@ -70,7 +70,8 @@ CASES += [("subscribes again after a stop is refused", {"burst": 1, "later": [[3
 CASES += [("replaces a notification session BlueZ kept", {"burst": 1, "later": [[300, 9]], "kept_session": True}, 0, "values: 1,9,1,9\n", None, PROBE, "notify_twice")]
 CASES += [("ends a subscription BlueZ turned off", {"burst": 2, "dies_after_ms": 200}, 0,
            "values: 1,2\nthen: StaleHandle\nattached: true\nagain: 1\n", None, PROBE, "notify_off")]
-CASES += [("keeps deadlines during a flood of signals", {"flood": 40, "values": [[1], [2]], "hang_at": "0003"}, 0,
+# The library reads faster than the fake sends, so this does not test a backlog that never empties.
+CASES += [("keeps deadlines during a flood of signals", {"flood_ms": 1000, "values": [[1], [2]], "hang_at": "0003"}, 0,
            "stopped: TimedOut, on time: true\n", None, PROBE, "flood")]
 CASES += [("refuses ids from an earlier backend", {}, 0, "read: StaleHandle\nnext: StaleHandle\ndescribed: true\n", None, PROBE, "recreate")]
 CASES += [("keeps a session when the bus refuses more rules", {"after_first_read": "link_loss", "max_rules": 4}, 0,
